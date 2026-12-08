@@ -234,6 +234,26 @@ def guess_model_assignments(
             claimed_columns.add(c)
             break
 
+    # Suggest a composite customer/ship-to key only when both columns are
+    # unambiguous. Name/description columns remain available as attributes.
+    customer_key = re.compile(
+        r"^(?:거래선|거래처|고객|매출처)(?:[\s_\-]*(?:코드|번호|id|code))?$|"
+        r"^(?:(?:bill[\s_\-]*to[\s_\-]*)?customer|client|partner)(?:[\s_\-]*(?:id|code|cd|no))?$",
+        re.IGNORECASE,
+    )
+    ship_key = re.compile(
+        r"^(?:ship[\s_\-]*to|배송처|납품처|출하처)(?:[\s_\-]*(?:id|code|cd|no|코드|번호))?$",
+        re.IGNORECASE,
+    )
+    customers = [c for c in columns if c not in claimed_columns and customer_key.fullmatch(c.strip())]
+    ships = [c for c in columns if c not in claimed_columns and ship_key.fullmatch(c.strip())]
+    if len(customers) == 1 and len(ships) == 1:
+        for c in (customers[0], ships[0]):
+            assignments.append(ColumnAssignment(column_name=c, role=ROLE_DIM_KEY,
+                dimension_name="고객/거래처", confidence=0.8,
+                reason="거래선 및 배송처 복합키 추천"))
+            claimed_columns.add(c)
+
     # 2. Partition detection (Entity/Subsidiary)
     for c in columns:
         if c in claimed_columns:

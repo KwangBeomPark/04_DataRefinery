@@ -1,0 +1,631 @@
+"""Choose, edit, preview and run saved report datasets."""
+
+from dataclasses import replace
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMenu, QPushButton, QTableView, QVBoxLayout, QWidget,
+)
+
+from src.background_jobs import JobCallbacks
+from src.mart import MartEngine, WorkspaceStore
+from src.mart.capacity import ResourcePreflight
+from src.mart.customer_report import (
+    ReportChangedError, preview_report, report_options, save_dataset, save_report_batch, save_report_csv,
+)
+from src.mart.database_view import saved_workspaces
+from src.mart.recipes import MartRecipe
+from src.mart.report_excel import apply_settings, export_settings, preview_settings
+from src.mart.team_share import prepare_share_batch
+
+from ..dialogs import info_dialog
+from .database_view_page import _GridModel
+from .report_excel_dialog import excel_text, review_excel_settings, workbook_error_text
+from .sql_view import SqlView
+
+
+_TEXT = {
+    'report': ('거래선 월간 수익성', 'Monthly customer profitability', 'Miesięczna rentowność klientów'),
+    'monthly': ('기본 월별 집계', 'Monthly summary', 'Podsumowanie miesięczne'),
+    'dataset': ('데이터셋', 'Dataset', 'Zestaw danych'),
+    'edit': ('설정 편집', 'Edit settings', 'Edytuj ustawienia'),
+    'copy': ('복제해 편집', 'Duplicate and edit', 'Powiel i edytuj'),
+    'copy_preset': ('기본 템플릿은 복제해서 설정을 바꿀 수 있습니다.',
+                    'Duplicate a preset to change its settings.', 'Powiel szablon, aby zmienić jego ustawienia.'),
+    'copy_name': ('{name} 사본', '{name} copy', '{name} — kopia'),
+    'dataset_name': ('이름', 'Name', 'Nazwa'),
+    'dataset_saved': ('데이터셋 설정 저장 완료', 'Dataset settings saved', 'Zapisano ustawienia zestawu'),
+    'groups': ('차원 열 · 행 기준', 'Dimensions · group rows by', 'Wymiary · grupowanie wierszy'),
+    'measures': ('팩트 열 · 합계', 'Fact columns · sum', 'Kolumny faktów · suma'),
+    'search': ('열 이름 검색', 'Find a column', 'Znajdź kolumnę'),
+    'editor_help': ('CSV에 넣을 열을 체크하세요. 고른 차원 조합마다 결과 한 행이 만들어집니다.',
+                    'Check the CSV columns. Each selected dimension combination produces one row.',
+                    'Zaznacz kolumny CSV. Każda kombinacja wybranych wymiarów tworzy jeden wiersz.'),
+    'editor_missing': ('이름을 입력하고 차원 열 1~16개, 팩트 열 1개 이상과 필터 조건을 확인하세요.',
+                       'Enter a name, choose 1–16 dimensions and at least one fact column, and check the filter.',
+                       'Wpisz nazwę, wybierz od 1 do 16 wymiarów i co najmniej jedną kolumnę faktów oraz sprawdź filtr.'),
+    'missing_fields': ('현재 DB에 없는 열 · {fields}', 'Columns no longer in this database · {fields}',
+                       'Kolumny niedostępne w tej bazie · {fields}'),
+    'edit_copy': ('필터나 열이 빠진 채 기존 파일명이 재사용되지 않도록 복제해 새 설정을 저장하세요.',
+                  'Duplicate and save a new definition to keep the existing file linked to its original settings.',
+                  'Powiel i zapisz nową definicję, aby dotychczasowy plik zachował swoje ustawienia.'),
+    'batch': ('여러 개 실행', 'Run multiple', 'Uruchom kilka'),
+    'prepare': ('배포용 CSV 준비', 'Prepare CSVs for sharing', 'Przygotuj CSV do udostępnienia'),
+    'prepared': ('C 드라이브에 배포용 CSV {saved}개 준비 · 실패 {failed}개. 5번에서 이어서 배포하세요.',
+                 'Prepared {saved} CSVs locally · Failed {failed}. Open screen 5 to publish.',
+                 'Przygotowano lokalnie: {saved} · Błędy: {failed}. Opublikuj na ekranie 5.'),
+    'batch_help': ('체크한 데이터셋을 위에서부터 같은 기간으로 하나씩 저장합니다.',
+                   'Save checked datasets from top to bottom for the same period.',
+                   'Zapisz zaznaczone zestawy od góry do dołu dla tego samego okresu.'),
+    'batch_results': ('순차 실행 결과', 'Batch results', 'Wyniki wykonania'),
+    'batch_done': ('CSV 저장 {saved}개 · 실패 {failed}개', 'Saved {saved} CSVs · Failed {failed}',
+                   'Zapisano pliki CSV: {saved} · Błędy: {failed}'),
+    'batch_headers': ('데이터셋|상태|파일 또는 상세', 'Dataset|Status|File or details', 'Zestaw danych|Stan|Plik lub szczegóły'),
+    'batch_saved': ('저장 완료', 'Saved', 'Zapisano'),
+    'batch_failed': ('실패', 'Failed', 'Błąd'),
+    'db': ('DB 선택', 'Database', 'Baza danych'),
+    'refresh': ('새로고침', 'Refresh', 'Odśwież'),
+    'empty': ('데이터셋을 사용하려면 적재된 DB와 합산할 지표가 필요합니다.',
+              'Datasets need loaded data and a measure with SUM aggregation.',
+              'Zestawy wymagają wczytanych danych i miary z agregacją SUM.'),
+    'grain': ('한 행 · {group} | 필터 · {filter}', 'One row per {group} | Filter · {filter}',
+              'Jeden wiersz na {group} | Filtr · {filter}'),
+    'start': ('시작 월', 'From month', 'Od miesiąca'),
+    'end': ('종료 월', 'To month', 'Do miesiąca'),
+    'filter': ('필터 열', 'Filter column', 'Kolumna filtra'),
+    'filter_value': ('일치하는 값', 'Matching value', 'Pasująca wartość'),
+    'all': ('전체', 'All rows', 'Wszystkie wiersze'),
+    'unmapped': ('(빈 값)', '(Blank value)', '(Pusta wartość)'),
+    'preview': ('미리보기', 'Preview', 'Podgląd'),
+    'checks': ('합계 검산 보기', 'View totals check', 'Pokaż kontrolę sum'),
+    'save': ('CSV 저장', 'Save CSV', 'Zapisz CSV'),
+    'ready': ('데이터셋과 기간을 확인하고 미리보기를 누르세요.', 'Check the dataset and period, then select Preview.',
+              'Sprawdź zestaw i okres, a następnie wybierz Podgląd.'),
+    'invalid_period': ('종료 월은 시작 월 이후로 선택하세요.', 'The end month must be at or after the start month.',
+                       'Miesiąc końcowy nie może być wcześniejszy niż początkowy.'),
+    'working': ('보고서를 처리하고 있습니다…', 'Processing the report…', 'Przetwarzanie raportu…'),
+    'wait': ('보고서 작업이 끝나면 창을 닫을 수 있습니다.', 'You can close the window when the report finishes.',
+             'Okno można zamknąć po zakończeniu raportu.'),
+    'error': ('보고서 작업을 완료하지 못했습니다. 다시 시도하거나 상세 내용을 확인하세요.',
+              'The report could not be completed. Retry or check the details.',
+              'Nie udało się przygotować raportu. Ponów próbę lub sprawdź szczegóły.'),
+    'rows': ('결과 {count:,}행 · 처음 {sample:,}행 표시 · {columns}열',
+             '{count:,} rows · first {sample:,} shown · {columns} columns',
+             'Wiersze: {count:,} · pokazano: {sample:,} · kolumny: {columns}'),
+    'verified': ('지표 {count}개 합계 일치', 'Totals match for {count} measures', 'Zgodne sumy dla {count} miar'),
+    'mismatch': ('합계 차이 또는 빈 금액이 있습니다. 검산을 확인하세요.',
+                 'Totals differ or values are blank. Check the totals before saving.',
+                 'Sumy się różnią lub wartości są puste. Sprawdź kontrolę sum.'),
+    'blank_key': ('결과 {count:,}행에 빈 행 기준 키가 있습니다.', '{count:,} result rows have a blank grouping key.',
+                  'Wiersze z pustym kluczem grupowania: {count:,}.'),
+    'changed': ('DB가 바뀌었습니다. 미리보기를 다시 실행한 뒤 저장하세요.',
+                'The database changed. Preview the report again before saving.',
+                'Baza uległa zmianie. Odśwież podgląd raportu przed zapisaniem.'),
+    'no_rows': ('선택한 기간과 분류에 데이터가 없습니다.', 'No data for this period and category.',
+                'Brak danych dla tego okresu i kategorii.'),
+    'saved': ('CSV 저장 완료 · {path}', 'CSV saved · {path}', 'Zapisano CSV · {path}'),
+    'exists': ('같은 이름의 파일이 있습니다. 다른 이름으로 저장하세요.',
+               'A file already has that name. Save under a different name.',
+               'Plik o tej nazwie już istnieje. Zapisz pod inną nazwą.'),
+    'check_headers': ('지표|DB 합계|CSV 합계|빈 값 행', 'Measure|Database total|CSV total|Rows with blank values',
+                      'Miara|Suma w bazie|Suma CSV|Wiersze z brakami'),
+}
+
+
+class CustomerReportPage(QWidget):
+    def __init__(self, language, runner, registry):
+        super().__init__()
+        self.language, self.runner, self.registry = language, runner, registry
+        self.busy = False
+        self.options = None
+        self.result = None
+        self._excel_review = None
+        self._status = 'empty', {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        top = QHBoxLayout()
+        self.db_label, self.dataset_label = QLabel(), QLabel()
+        self.databases = QComboBox()
+        self.datasets = QComboBox()
+        self.datasets.setMinimumContentsLength(18)
+        self.datasets.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.refresh, self.edit, self.copy = QPushButton(), QPushButton(), QPushButton()
+        top.addWidget(self.db_label)
+        top.addWidget(self.databases)
+        top.addWidget(self.refresh)
+        top.addWidget(self.dataset_label)
+        top.addWidget(self.datasets, 1)
+        top.addWidget(self.edit)
+        top.addWidget(self.copy)
+        self.excel_button = QPushButton()
+        excel_menu = QMenu(self.excel_button)
+        self.excel_export = excel_menu.addAction('', self._export_settings)
+        self.excel_import = excel_menu.addAction('', self._import_settings)
+        self.excel_button.setMenu(excel_menu)
+        top.addWidget(self.excel_button)
+        self.sql_view = SqlView(self)
+        top.addWidget(self.sql_view)
+        layout.addLayout(top)
+
+        controls = QHBoxLayout()
+        self.start_label, self.end_label = QLabel(), QLabel()
+        self.start, self.end = QComboBox(), QComboBox()
+        for widget in (self.start_label, self.start, self.end_label, self.end):
+            controls.addWidget(widget)
+        controls.addStretch(1)
+        self.preview_button, self.batch_button = QPushButton(), QPushButton()
+        self.prepare_button = QPushButton()
+        controls.addWidget(self.preview_button)
+        controls.addWidget(self.batch_button)
+        controls.addWidget(self.prepare_button)
+        layout.addLayout(controls)
+        self.grain, self.result_label, self.status = QLabel(), QLabel(), QLabel()
+        for label in (self.grain, self.result_label, self.status):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.grain)
+        layout.addWidget(self.result_label)
+        self.table = QTableView()
+        self.table.setModel(_GridModel(self.table))
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setDefaultSectionSize(145)
+        layout.addWidget(self.table, 1)
+
+        footer = QHBoxLayout()
+        self.check_button, self.save_button = QPushButton(), QPushButton()
+        footer.addWidget(self.status, 1)
+        footer.addWidget(self.check_button)
+        footer.addWidget(self.save_button)
+        layout.addLayout(footer)
+
+        self.databases.currentIndexChanged.connect(self._select_database)
+        self.refresh.clicked.connect(self.open_existing)
+        self.edit.clicked.connect(lambda: self._edit_dataset(duplicate=False))
+        self.copy.clicked.connect(lambda: self._edit_dataset(duplicate=True))
+        self.batch_button.clicked.connect(lambda: self._batch())
+        self.prepare_button.clicked.connect(lambda: self._batch(for_share=True))
+        for combo in (self.start, self.end, self.datasets):
+            combo.currentIndexChanged.connect(self._reset_preview)
+        self.preview_button.clicked.connect(self._preview)
+        self.check_button.clicked.connect(self._show_checks)
+        self.save_button.clicked.connect(self._save)
+        self.apply_language(language)
+
+    def t(self, key):
+        return _TEXT[key][{'ko': 0, 'en': 1, 'pl': 2}.get(self.language, 1)]
+
+    def apply_language(self, language):
+        self.language = language
+        self.sql_view.apply_language(language)
+        self.excel_button.setText(excel_text(language, 'menu'))
+        self.excel_export.setText(excel_text(language, 'export'))
+        self.excel_import.setText(excel_text(language, 'import'))
+        for widget, key in ((self.dataset_label, 'dataset'), (self.db_label, 'db'), (self.refresh, 'refresh'),
+                            (self.start_label, 'start'), (self.end_label, 'end'), (self.edit, 'edit'), (self.copy, 'copy'),
+                            (self.preview_button, 'preview'), (self.batch_button, 'batch'),
+                            (self.prepare_button, 'prepare'),
+                            (self.check_button, 'checks'), (self.save_button, 'save')):
+            widget.setText(self.t(key))
+        for index in range(self.datasets.count()):
+            self.datasets.setItemText(index, self._dataset_name(self.datasets.itemData(index)))
+        self._render()
+
+    def open_existing(self):
+        if self.busy:
+            return
+        selected = self.databases.currentData()
+        try:
+            workspaces = saved_workspaces(self.registry)
+        except OSError as error:
+            self._set_status('error')
+            self.status.setToolTip(str(error))
+            return
+        self.databases.blockSignals(True)
+        self.databases.clear()
+        for path in workspaces:
+            self.databases.addItem(path.name, path)
+        if selected in workspaces:
+            self.databases.setCurrentIndex(workspaces.index(selected))
+        self.databases.blockSignals(False)
+        self._select_database()
+
+    def _select_database(self):
+        self.sql_view.clear()
+        previous = self.datasets.currentData()
+        self.options = None
+        self.result = None
+        for combo in (self.start, self.end, self.datasets):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.blockSignals(False)
+        if self.databases.currentData() is None:
+            self._set_status('empty')
+            return
+
+        def loaded(options):
+            self.options = options
+            for combo in (self.start, self.end):
+                combo.blockSignals(True)
+            for month in options.periods:
+                self.start.addItem(month, month)
+                self.end.addItem(month, month)
+            self.end.setCurrentIndex(len(options.periods) - 1)
+            for combo in (self.start, self.end):
+                combo.blockSignals(False)
+            self._populate_datasets(previous.id if previous else None)
+            self._reset_preview()
+
+        self._run(report_options, loaded, preflight=False)
+
+    def _reset_preview(self):
+        self.sql_view.clear()
+        self.result = None
+        first, last = self.start.currentData(), self.end.currentData()
+        if first is None or last is None or self.datasets.currentData() is None:
+            self._set_status('empty')
+        else:
+            self._set_status('invalid_period' if first > last else 'ready')
+
+    def _dataset_name(self, dataset):
+        if dataset.id == 'profit':
+            return self.t('report')
+        if dataset.id == 'monthly':
+            return self.t('monthly')
+        return dataset.recipe.name
+
+    def _populate_datasets(self, preferred):
+        self.datasets.blockSignals(True)
+        self.datasets.clear()
+        for index, dataset in enumerate(self.options.datasets):
+            self.datasets.addItem(self._dataset_name(dataset), dataset)
+            if dataset.id == preferred:
+                self.datasets.setCurrentIndex(index)
+        self.datasets.blockSignals(False)
+
+    @staticmethod
+    def _checked(items):
+        return tuple(items.item(index).data(Qt.ItemDataRole.UserRole) for index in range(items.count())
+                     if items.item(index).checkState() == Qt.CheckState.Checked)
+
+    @staticmethod
+    def _check_item(items, label, value, selected):
+        item = QListWidgetItem(label)
+        item.setData(Qt.ItemDataRole.UserRole, value)
+        item.setToolTip(label)
+        item.setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
+        items.addItem(item)
+
+    def _column_picker(self, layout, title, source, selected):
+        side = QVBoxLayout()
+        layout.addLayout(side, 1)
+        side.addWidget(QLabel(self.t(title)))
+        search, items = QLineEdit(), QListWidget()
+        search.setPlaceholderText(self.t('search'))
+        search.setClearButtonEnabled(True)
+        side.addWidget(search)
+        side.addWidget(items, 1)
+        for field in source:
+            self._check_item(items, field, field, field in selected)
+
+        def find(text):
+            for index in range(items.count()):
+                item = items.item(index)
+                item.setHidden(text.casefold() not in item.text().casefold())
+
+        search.textChanged.connect(find)
+        return items
+
+    def _edit_dataset(self, *, duplicate):
+        selected = self.datasets.currentData()
+        if self.busy or selected is None or self.options is None:
+            return
+        recipe = selected.recipe
+        group_fields = set(recipe.group_by)
+        missing_dimensions = (group_fields | {field for field, _ in recipe.filters}) - set(self.options.dimensions)
+        missing_measures = set(recipe.columns) - group_fields - set(self.options.measures)
+        missing = sorted(missing_dimensions | missing_measures)
+        if missing and not duplicate:
+            info_dialog(self, self.t('edit'), self.t('missing_fields').format(fields=', '.join(missing)) + '\n' + self.t('edit_copy'))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.t('copy' if duplicate else 'edit'))
+        dialog.resize(780, 600)
+        layout = QVBoxLayout(dialog)
+        if missing:
+            warning = QLabel(self.t('missing_fields').format(fields=', '.join(missing)))
+            warning.setTextFormat(Qt.TextFormat.PlainText)
+            warning.setWordWrap(True)
+            layout.addWidget(warning)
+        form = QFormLayout()
+        layout.addLayout(form)
+        title = self._dataset_name(selected)
+        name = QLineEdit(self.t('copy_name').format(name=title) if duplicate else title)
+        name.setMaxLength(100)
+        form.addRow(self.t('dataset_name'), name)
+        filter_column, filter_value = QComboBox(), QLineEdit()
+        filter_value.setPlaceholderText(self.t('unmapped'))
+        filter_column.addItem(self.t('all'), None)
+        for field in self.options.dimensions:
+            filter_column.addItem(field, field)
+        if recipe.filters:
+            field, value = recipe.filters[0]
+            index = filter_column.findData(field)
+            filter_column.setCurrentIndex(index)
+            if index >= 0:
+                filter_value.setText(value)
+        filter_value.setEnabled(filter_column.currentData() is not None)
+        filter_column.currentIndexChanged.connect(lambda: filter_value.setEnabled(filter_column.currentData() is not None))
+        form.addRow(self.t('filter'), filter_column)
+        form.addRow(self.t('filter_value'), filter_value)
+        help_text = QLabel(self.t('editor_help'))
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        columns = QHBoxLayout()
+        layout.addLayout(columns, 1)
+        groups = self._column_picker(columns, 'groups', self.options.dimensions, recipe.group_by)
+        measures = self._column_picker(columns, 'measures', self.options.measures, recipe.columns)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def accept():
+            if (name.text().strip() and 1 <= len(self._checked(groups)) <= 16 and self._checked(measures)
+                    and filter_column.currentIndex() >= 0):
+                dialog.accept()
+            else:
+                info_dialog(dialog, dialog.windowTitle(), self.t('editor_missing'))
+
+        buttons.accepted.connect(accept)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        group_by, metric_fields = self._checked(groups), self._checked(measures)
+        field = filter_column.currentData()
+        draft = MartRecipe(name.text().strip(), group_by=group_by, columns=group_by + metric_fields,
+                           filters=((field, filter_value.text()),) if field is not None else ())
+        previous = None if duplicate else selected
+
+        def saved(dataset):
+            items = self.options.datasets
+            items = (*items, dataset) if previous is None else tuple(dataset if item == previous else item for item in items)
+            self.options = replace(self.options, datasets=items)
+            self._populate_datasets(dataset.id)
+            self.result = None
+            self._set_status('dataset_saved')
+
+        self._run(lambda engine: save_dataset(engine, draft, previous), saved, preflight=False)
+
+    def _batch(self, *, for_share=False):
+        first, last = self.start.currentData(), self.end.currentData()
+        if self.busy or self.options is None or first is None or last is None or first > last:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.t('prepare' if for_share else 'batch'))
+        dialog.resize(610, 375)
+        layout = QVBoxLayout(dialog)
+        help_text = QLabel(self.t('batch_help'))
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        items = QListWidget()
+        selected = self.datasets.currentData()
+        for dataset in self.options.datasets:
+            self._check_item(items, self._dataset_name(dataset) + ' · ' + dataset.filename, dataset, dataset == selected)
+        layout.addWidget(items, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        items.itemChanged.connect(lambda: buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(self._checked(items))))
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        datasets = self._checked(items)
+        if not datasets:
+            return
+        if for_share:
+            self.sql_view.clear()
+
+            def prepared(result):
+                _, entries = result
+                count = sum(bool(item['sha256']) for item in entries)
+                self._set_status('prepared', saved=count, failed=len(entries) - count)
+                if count != len(entries):
+                    self._show_table('batch_results', 'batch_headers', [
+                        (item['file'], self.t('batch_saved' if item['sha256'] else 'batch_failed'), item['error']) for item in entries
+                    ])
+
+            self._run(lambda engine: prepare_share_batch(engine, datasets, first, last), prepared)
+            return
+        folder = QFileDialog.getExistingDirectory(self, self.t('save'))
+        if not folder:
+            return
+        self.sql_view.clear()
+
+        def done(outcomes):
+            names = {dataset.id: self._dataset_name(dataset) for dataset in datasets}
+            rows = [(names[token], self.t('batch_saved' if path else 'batch_failed'), str(path) if path else detail)
+                    for token, path, detail in outcomes]
+            saved_count = sum(path is not None for _, path, _ in outcomes)
+            self._set_status('batch_done', saved=saved_count, failed=len(rows) - saved_count)
+            self._show_table('batch_results', 'batch_headers', rows)
+
+        self._run(lambda engine: save_report_batch(engine, datasets, first, last, folder), done)
+
+    def _excel_error(self, error):
+        self._set_status('exists' if isinstance(error, FileExistsError) else 'error')
+        detail = workbook_error_text(self.language, error)
+        self.status.setToolTip(detail)
+        info_dialog(self, excel_text(self.language, 'menu'), detail)
+
+    def _export_settings(self):
+        if self.busy or not self.options or not self.options.datasets:
+            return
+        language = self.language
+        path, _ = QFileDialog.getSaveFileName(self, excel_text(language, 'export'), excel_text(language, 'file'), 'Excel (*.xlsx)')
+        if not path:
+            return
+        target = Path(path) if Path(path).suffix else Path(path).with_suffix('.xlsx')
+
+        def exported(saved):
+            self._set_status('excel_exported')
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(saved))):
+                info_dialog(self, excel_text(language, 'export'), str(saved))
+
+        self._run(lambda engine: export_settings(engine, target, language), exported, preflight=False, failure=self._excel_error)
+
+    def _import_settings(self):
+        if self.busy or not self.options or not self.options.datasets:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, excel_text(self.language, 'import'), '', 'Excel (*.xlsx)')
+        if not path:
+            return
+
+        def inspected(review):
+            self._excel_review = Path(path), review
+
+        self._run(lambda engine: preview_settings(engine, path), inspected, preflight=False, failure=self._excel_error)
+
+    def _review_settings(self, path, review):
+        self._set_status('ready' if self.preview_button.isEnabled() else 'empty')
+        if not review_excel_settings(self, self.language, review, self._dataset_name):
+            return
+        selected = self.datasets.currentData()
+
+        def applied(options):
+            self.options = options
+            self._populate_datasets(selected.id if selected else None)
+            self._reset_preview()
+            self._set_status('excel_applied')
+
+        self._run(lambda engine: apply_settings(engine, path, review), applied, preflight=False, failure=self._excel_error)
+
+    def _preview(self):
+        first, last, dataset = self.start.currentData(), self.end.currentData(), self.datasets.currentData()
+        if self.busy or first is None or last is None or first > last or dataset is None:
+            return
+        self.sql_view.clear()
+        self.result = None
+
+        def done(result):
+            self.result = result
+            if not result.total_rows:
+                self._set_status('no_rows')
+            elif result.blank_key_rows:
+                self._set_status('blank_key', count=result.blank_key_rows)
+            elif result.matches:
+                self._set_status('verified', count=len(result.checks))
+            else:
+                self._set_status('mismatch')
+
+        self._run(lambda engine: preview_report(engine, first, last, dataset), done)
+
+    def _show_checks(self):
+        if self.result is None:
+            return
+        self._show_table('checks', 'check_headers', self.result.checks)
+
+    def _show_table(self, title, headers, rows):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.t(title))
+        dialog.resize(780, 530)
+        layout = QVBoxLayout(dialog)
+        table = QTableView()
+        model = _GridModel(table)
+        model.replace(self.t(headers).split('|'), rows)
+        table.setModel(model)
+        table.horizontalHeader().setDefaultSectionSize(180)
+        table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def _save(self):
+        result = self.result
+        if self.busy or result is None or not result.total_rows or not result.matches:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, self.t('save'), result.dataset.filename, 'CSV (*.csv)', options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not filename:
+            return
+        target = Path(filename)
+        if not target.suffix:
+            target = target.with_suffix('.csv')
+        self._run(lambda engine: save_report_csv(engine, result, target),
+                  lambda saved: self._set_status('saved', path=str(saved)))
+
+    def _run(self, task, success, *, preflight=True, failure=None):
+        path = self.databases.currentData()
+        if path is None or self.busy:
+            return
+        self.busy = True
+        self._set_status('working')
+
+        def failed(error):
+            if isinstance(error, ReportChangedError):
+                self.result = None
+                self._set_status('changed')
+            else:
+                self._set_status('exists' if isinstance(error, FileExistsError) else 'error')
+            self.status.setToolTip(str(error))
+
+        work = self.sql_view.job(lambda _: task(
+            MartEngine(WorkspaceStore(path), preflight=ResourcePreflight() if preflight else None),
+        ))
+        if not self.runner.start('mart-customer-report', work, JobCallbacks(
+            on_progress=lambda *_: None, on_success=success, on_error=failure or failed, on_finished=self._finished,
+        )):
+            self._set_status('error')
+            self._finished()
+
+    def _finished(self):
+        self.sql_view.finish()
+        self.busy = False
+        self._render()
+        if self._excel_review is not None:
+            pending, self._excel_review = self._excel_review, None
+            self._review_settings(*pending)
+
+    def _set_status(self, key, **values):
+        self._status = key, values
+        self.status.setToolTip('')
+        self._render()
+
+    def _render(self):
+        key, values = self._status
+        if key in ('excel_exported', 'excel_applied'):
+            self.status.setText(excel_text(self.language, 'exported' if key == 'excel_exported' else 'saved'))
+        else:
+            self.status.setText(self.t(key).format(**values))
+        first, last = self.start.currentData(), self.end.currentData()
+        ready = not self.busy and first is not None and last is not None
+        self.databases.setEnabled(not self.busy)
+        self.refresh.setEnabled(not self.busy)
+        self.excel_button.setEnabled(not self.busy and bool(self.options and self.options.datasets))
+        self.sql_view.setEnabled(not self.busy)
+        for combo in (self.start, self.end, self.datasets):
+            combo.setEnabled(ready)
+        dataset = self.datasets.currentData()
+        self.datasets.setToolTip(self.datasets.currentText())
+        self.copy.setEnabled(ready and dataset is not None)
+        self.edit.setEnabled(ready and dataset is not None and dataset.id not in ('profit', 'monthly'))
+        self.edit.setToolTip(self.t('copy_preset') if dataset is not None and dataset.id in ('profit', 'monthly') else '')
+        self.batch_button.setEnabled(ready and first <= last and self.datasets.count() > 0)
+        self.prepare_button.setEnabled(self.batch_button.isEnabled())
+        self.preview_button.setEnabled(ready and first <= last and dataset is not None)
+        grain = ''
+        if dataset:
+            filters = ', '.join(f'{key} = {value or self.t("unmapped")}' for key, value in dataset.recipe.filters)
+            grain = self.t('grain').format(group=' × '.join(dataset.recipe.group_by), filter=filters or self.t('all'))
+        self.grain.setText(grain)
+        result = self.result
+        self.check_button.setEnabled(not self.busy and bool(result and result.total_rows))
+        self.save_button.setEnabled(not self.busy and bool(result and result.total_rows and result.matches))
+        columns = result.dataset.recipe.columns if result else ()
+        self.table.model().replace(columns, result.rows if result else ())
+        self.result_label.setText(self.t('rows').format(count=result.total_rows, sample=len(result.rows),
+                                                        columns=len(columns)) if result else '')

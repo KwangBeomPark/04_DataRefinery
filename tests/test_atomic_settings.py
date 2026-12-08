@@ -113,6 +113,67 @@ class AtomicSettingsTests(unittest.TestCase):
         wait.assert_not_called()
         self.assertEqual(target.read_text(encoding="utf-8"), "old")
 
+    @unittest.skipUnless(os.name == "nt", "Windows owner assignment")
+    def test_draft_owner_and_inherited_access_survive_replacement(self):
+        import win32api
+        import win32con
+        import win32file
+        import win32security
+
+        target = self.root / "draft.json"
+        parent = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)", win32security.SDDL_REVISION_1,
+        )
+        dacl = win32security.DACL_SECURITY_INFORMATION
+        win32security.SetNamedSecurityInfo(
+            str(self.root), win32security.SE_FILE_OBJECT, dacl | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+            None, None, parent.GetSecurityDescriptorDacl(), None,
+        )
+        token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+        try:
+            user, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+        finally:
+            token.Close()
+
+        create_file = win32file.CreateFile
+        inheritable_handles = []
+
+        def record_handle(path, access, share, security, disposition, flags, template):
+            self.assertEqual(security.SECURITY_DESCRIPTOR.GetSecurityDescriptorOwner(), user)
+            self.assertIsNone(security.SECURITY_DESCRIPTOR.GetSecurityDescriptorDacl())
+            handle = create_file(path, access, share, security, disposition, flags, template)
+            inheritable_handles.append(os.get_handle_inheritable(int(handle)))
+            return handle
+
+        with patch.object(win32file, "CreateFile", side_effect=record_handle):
+            atomic_write_json(target, {"resume": False}, windows_user_owned=True)
+            atomic_write_json(target, {"resume": True}, windows_user_owned=True)
+
+        self.assertEqual(inheritable_handles, [False, False])
+        saved = win32security.GetNamedSecurityInfo(
+            str(target), win32security.SE_FILE_OBJECT, dacl | win32security.OWNER_SECURITY_INFORMATION,
+        )
+        self.assertEqual(saved.GetSecurityDescriptorOwner(), user)
+        saved_dacl = win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(
+            saved, win32security.SDDL_REVISION_1, dacl,
+        )
+        self.assertIn("(A;ID;FA;;;OW)", saved_dacl)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"resume": True})
+
+    @unittest.skipUnless(os.name == "nt", "Windows owner assignment")
+    def test_owner_assignment_failure_keeps_the_previous_draft(self):
+        target = self.root / "draft.json"
+        target.write_bytes(b'{"resume": "previous"}')
+        with (
+            patch("src.atomic_write._open_windows_user_owned", side_effect=PermissionError("owner denied")),
+            patch("src.atomic_write.os.replace") as replace,
+        ):
+            with self.assertRaises(PermissionError):
+                atomic_write_json(target, {"resume": "new"}, windows_user_owned=True)
+        replace.assert_not_called()
+        self.assertEqual(target.read_bytes(), b'{"resume": "previous"}')
+        self.assertEqual(list(self.root.glob(".draft.json.*.tmp")), [])
+
     def test_unique_temporary_paths_and_explicit_false_setting(self):
         target = self.root / "settings.json"
         paths = []

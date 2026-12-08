@@ -30,6 +30,48 @@ class MartWorkspaceTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = create_or_get_app()
 
+    def test_dimension_excel_buttons_complete_export_and_import(self):
+        from openpyxl import load_workbook
+        from PySide6.QtWidgets import QDialog, QFileDialog, QInputDialog
+        from src.mart import MartEngine, WorkspaceStore
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            widget = MartWorkspace("ko", ImmediateRunner(), root=root / "workspaces")
+            widget.name.setText("sales")
+            widget.create_workspace()
+            source = root / "input.csv"
+            source.write_text("period,id,customer,ship_to,sales\n2026-01,1,001,02,10\n", encoding="utf-8")
+            widget.set_files([source])
+            widget.fact.setText("sales")
+            widget.period.setCurrentText("period")
+            widget.row_keys.set_values(["id"])
+            widget.dims = [Dimension("Customer", ("customer", "ship_to"))]
+            widget.metrics = [Measure("sales", "sales")]
+            widget.save_model()
+            engine = MartEngine(WorkspaceStore(widget.current), preflight=lambda *_: {"allowed": True})
+            engine.load_snapshot(widget.model, [source], {"period": "2026-01"}, [source.name], complete=True)
+
+            workbook = root / "members.xlsx"
+            with patch.object(QInputDialog, "getItem", side_effect=[("Customer", True), ("전체 멤버", True)]), \
+                    patch.object(QFileDialog, "getSaveFileName", return_value=(str(workbook), "")):
+                widget.dimension_export.click()
+            self.assertTrue(workbook.is_file())
+            book = load_workbook(workbook)
+            sheet = book["Members"]
+            column = sheet.max_column + 1
+            sheet.cell(1, column, "Channel")
+            sheet.cell(2, column, "Online")
+            book.save(workbook)
+            book.close()
+
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(workbook), "")), \
+                    patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted):
+                widget.dimension_import.click()
+            self.assertEqual(engine.sample()["rows"][0]["Channel"], "Online")
+            self.assertIn("Channel", widget.export_cols.options)
+            widget.close()
+
     def test_workspace_flow(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

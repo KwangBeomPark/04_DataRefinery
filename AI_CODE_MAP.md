@@ -4,8 +4,7 @@
 
 ## 1. 앱 실행과 버전
 
-- 기본 UI: PySide6(Qt), `src/qt/`의 네 가지 업무 탭.
-- Qt 화면 순서: DWH → 데이터셋 배포(Publisher) → 집계(Slicer) → 데이터 정제 도구(Data Prep). 마지막 탭 안에 CSV 복구와 프로모션이 있으며 기존 위젯 별칭과 레거시 Tkinter 경로를 보존합니다.
+- 기본 UI: PySide6(Qt). 상단 업무 메뉴에서 새 DB 만들기를 기본으로 열고, 기존 DWH 및 데이터셋 배포도 같은 메뉴에서 엽니다. 오른쪽 보조 도구는 CSV 복구·집계·프로모션을 엽니다. 레거시 Tkinter 경로를 보존합니다.
 - 정제 탭 등 후속 제품 제안은 `docs/DATA_PREPARATION_ROADMAP.md`에서 관리합니다. 제안 기능과 현재 구현을 구분합니다.
 - A단계 첫 구현은 `data_aggregator.py`의 원본 경로 보호·엄격 수치 검사, Qt 숫자 표기 선택과 `preset_manager.py`의 표기 저장입니다. 동작·검증 경계는 `docs/PHASE_A_SAFETY_REVIEW.md`를 따릅니다.
 - 개발 실행: `python -m src.data_refinery` 또는 `run_app.bat`.
@@ -66,6 +65,8 @@ flowchart TD
 
 표본·출력에서는 팩트의 기간·분할·행 기준이 동명 Type1 차원 속성보다 우선합니다. 후보 매니페스트의 출력 의미 버전과 현재 모델 해시·기간 경계는 승인·안내·로컬/원격 게시 전에 검증합니다. 의미 버전이 없거나 이전인 후보는 보존하고 새 후보 생성과 재승인을 요구합니다.
 
+차원 Excel 왕복은 `dimension_excel.py`와 `mart_dimension_excel.py`에서 처리합니다. DuckDB에 복합 자연키별 사용자 속성을 저장하고, 미리보기 승인과 적용 사이에 작업공간·리비전·파일 해시를 확인합니다. 기존 팩트와 모델 계약을 유지하며, 표본과 출력 쿼리에서 현재 사용자 분류를 읽습니다. `profit_reports.py`와 `profit_preview.py`는 거래선별 요약과 비용 상세 후보를 비교합니다. 두 결과의 대사 전과 별도 검산 결과는 게시용 후보에서 제외합니다.
+
 공유 열의 표본·출력 우선순위는 팩트 → 모든 차원의 자연키 → 차원 속성입니다. 같은 역할의 중복은 선언 순서상 첫 차원이 담당합니다. 출력 의미 버전 2 미만은 재생성해야 하며, Excel M 안내는 가로형 후보로 제한합니다. `ui.json`의 인식된 필드가 잘못된 구조나 값이면 원본을 보존하고 편의 설정만 기본값으로 열어 별도 경고합니다.
 
 | 모듈 | 책임 | 변경 시 주의 |
@@ -75,8 +76,16 @@ flowchart TD
 | `src/qt/app.py` | QApplication·폰트·테마·자산 경로 초기화 | 개발/번들 자산 탐색을 함께 유지 |
 | `src/qt/ui_state.py` | "Explain, don't block" 마이크로 넛지 헬퍼·비활성 사유 바인딩 (`set_button_enabled_with_nudge`) | 툴팁과 활성화 상태 동기화, 비활성 시 사유와 해결 행동을 함께 노출 |
 | `src/sample_data.py` | 테스트 및 시연용 DWH 샘플 원천 데이터(마스터 2종, P&L, 재고, 가격) 합성 생성 | 실데이터 보존 가드 준수, 기본 경로는 `UserSetting` DWH 설정 경로 |
-| `src/qt/main_window.py` | 네 탭·언어·메뉴·시작 시 백그라운드 업데이트 확인 | 업무 엔진과 화면 책임 분리, 24시간 주기 확인·원클릭 업데이트 배지·자동 확인 토글 제공 |
+| `src/qt/main_window.py` | 업무 메뉴·보조 도구·언어·시작 시 백그라운드 업데이트 확인 | 업무 엔진과 화면 책임 분리, 24시간 주기 확인·원클릭 업데이트 배지·자동 확인 토글 제공 |
+| `src/qt/widgets/new_database_page.py`, `src/mart/new_database.py` | 새 작업공간의 CSV 용도 분류, Unique팩트 행, 차원에 열 묶기, Natural Key 지정, 가로형 지표, 초안, 전체 검증 및 첫 적재 | 임시 DuckDB에서 전체 대사한 후 새 공간으로 이동. 기존 `MartModel`·`model.json`·DuckDB 메타데이터를 공유하므로 다음 적재와 호환 |
+| `src/qt/widgets/database_view_page.py`, `src/mart/database_view.py` | 첫 적재 완료 및 월 자료에서 여는 `DB 구조 보기`, 차원 매핑에서 선택한 차원의 전체 행을 여는 `차원 전체 데이터 보기` | 기존 작업공간을 읽기 전용으로 조회. 기간·키·지표 열 조건과 페이지, 기록된 행 수·지표 합계 및 미기록 범위 행 검사. 차원 조회에 빈 관리 분류가 있으면 해당 작업공간·차원 매핑으로 연결 |
+| `src/qt/widgets/dimension_mapping_page.py`, `src/mart/dimension_excel.py` | 번호가 붙은 `3. 차원 매핑 관리`의 Excel 내보내기·미리보기·백업 후 반영 | 작업공간 잠금 안에서 영향·리비전·파일 해시를 확인하고, DB 사본과 로그를 보존한 뒤 관리 열과 값을 반영 |
+| `src/qt/widgets/monthly_load_page.py`, `src/mart/monthly_load.py`, `src/mart/update_backup.py` | `2. 월 자료 추가·정정`의 신규 월 CSV 검사와 누적 적재 | 저장 모델 기준으로 한 달치 파일을 검사하고, 이미 적재한 월은 변경하지 않는다. 작업공간 잠금 안에서 백업 검증 후 적재하며 변경 전후 기록을 남긴다. 입력에 미분류가 있으면 백업 전에 확인하고 적재 후 해당 차원 매핑으로 연결 |
+| `src/qt/widgets/customer_report_page.py`, `src/mart/customer_report.py` | `4. 보고서 뽑기`의 26열 템플릿, 차원·팩트 열과 선택 필터 편집, 저장한 데이터셋의 순차 실행 | 정의는 작업공간 `report_catalog.json`에서 관리. DuckDB를 읽기 전용으로 조회하고 검산 후 로컬 새 CSV에 저장. 백업에 카탈로그 포함 |
 | `src/qt/jobs.py`, `src/background_jobs.py` | Qt 타이머 연동·백그라운드 실행·콜백 | UI 갱신은 UI 스레드에서 수행 |
+| `src/qt/widgets/sql_view.py`, `src/mart/sql_activity.py` | 1~4번 화면의 주요 SQL 설명·보기·복사 | 호출 지점에서 선택한 문장만 현재 작업 범위에서 수집. 바인딩 값을 저장하지 않으며 예정 SQL은 실사용 템플릿에서 생성 |
+| `src/qt/widgets/team_share_page.py`, `src/mart/team_share.py` | 4번의 검산 CSV 준비와 5번 공유 폴더 배포·메일 초안 | DB별 로컬 준비 목록, 대상 폴더 잠금, 기존 공유본 백업, 교체 전후 파일 해시 확인 |
+| `src/mart/report_excel.py`, `src/qt/widgets/report_excel_dialog.py` | 4번의 데이터셋 설정 Excel 내보내기·가져오기, 변경 검토 | DB와 내보낸 설정을 식별하고 동일한 변경을 잠금 안에서 확인한 뒤 카탈로그를 일괄 저장 |
 | `src/csv_processing.py` | CSV/TXT/Excel 파싱·숫자·인코딩·안전한 출력 | 원본 덮어쓰기·불완전한 결과 파일 방지 |
 | `src/promotion_normalizer.py` | 프로모션 입력 검증·정규화·일별 출력 | 압축 기준 규칙과 일별 분석 결과를 구분 |
 | `src/data_aggregator.py`, `src/aggregator_fields.py` | 대용량 집계·수식·필터·필드 상태 | 업무 로직을 UI로 이동하지 않음 |

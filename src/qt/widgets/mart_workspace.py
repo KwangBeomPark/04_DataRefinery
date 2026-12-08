@@ -27,6 +27,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -406,6 +408,16 @@ _TEXT["pl"].extend(
 )
 
 
+class _StatusLabel(QLabel):
+    """Only occupy a row while there is something useful to report."""
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text) and text not in (_TEXT["ko"][67], _TEXT["en"][67], _TEXT["pl"][67]))
+
+    def clear(self):
+        self.setText("")
+
+
 class MultiPick(QPushButton):
     changed = Signal()
 
@@ -525,39 +537,57 @@ class MartWorkspace(QWidget):
 
     def _build(self):
         outer = QVBoxLayout(self)
-        self.status = QLabel()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(2)
+        self.status = _StatusLabel()
         self.status.setWordWrap(True)
         outer.addWidget(self.status)
-        self.settings_warning = QLabel()
+        self.settings_warning = _StatusLabel()
+        self.settings_warning.hide()
         self.settings_warning.setWordWrap(True)
         outer.addWidget(self.settings_warning)
         self.edit_area = QWidget()
         outer.addWidget(self.edit_area)
         base = QVBoxLayout(self.edit_area)
-        row = QHBoxLayout()
-        self.workspaces = QListWidget()
-        self.workspaces.setMaximumHeight(85)
+        base.setContentsMargins(0, 0, 0, 0)
+        base.setSpacing(2)
+        self.workspace_controls = QWidget()
+        row = QHBoxLayout(self.workspace_controls)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.workspaces = QComboBox()
+        self.workspaces.setPlaceholderText(self.t(0))
+        self.workspaces.setMinimumWidth(180)
         self.workspaces.currentTextChanged.connect(self._select)
         row.addWidget(self.workspaces)
-        side = QVBoxLayout()
         self.name = QLineEdit()
-        side.addWidget(self.name)
-        ws_btns = QHBoxLayout()
+        self.name.hide()
         self.create_button = self.button(1, self.create_workspace)
         self.clone_button = QPushButton("📋 설계도 복제 (새 별도 DB)")
         self.clone_button.clicked.connect(self.clone_workspace_blueprint)
-        ws_btns.addWidget(self.create_button)
-        ws_btns.addWidget(self.clone_button)
-        side.addLayout(ws_btns)
-        row.addLayout(side)
-        base.addWidget(self.label(0))
-        base.addLayout(row)
+        self.create_button.hide()
+        self.clone_button.hide()
+        self.workspace_menu_button = QPushButton("⋯")
+        self.workspace_menu = QMenu(self.workspace_menu_button)
+        self.workspace_create_action = self.workspace_menu.addAction("")
+        self.workspace_create_action.triggered.connect(self._prompt_create_workspace)
+        self.workspace_clone_action = self.workspace_menu.addAction("")
+        self.workspace_clone_action.triggered.connect(self.clone_workspace_blueprint)
+        self.workspace_menu_button.setMenu(self.workspace_menu)
+        self.workspace_menu_button.setFixedWidth(42)
+        row.addWidget(self.workspace_menu_button)
+        self.guide_button = QPushButton("?")
+        self.guide_button.setFixedWidth(42)
+        self.guide_button.clicked.connect(lambda: QMessageBox.information(self, self.t(0), self.workflow_guide_banner.text()))
+        row.addWidget(self.guide_button)
+        base.addWidget(self.workspace_controls)
         self.workflow_guide_banner = QLabel()
-        self.workflow_guide_banner.setWordWrap(True)
+        self.workflow_guide_banner.setWordWrap(False)
+        self.workflow_guide_banner.setMaximumHeight(30)
         self.workflow_guide_banner.setStyleSheet(
             "background-color: #f0f7ff; border: 1px solid #bfdbfe; border-radius: 4px; padding: 6px 10px; color: #1e3a8a;"
         )
-        base.addWidget(self.workflow_guide_banner)
+        self.workflow_guide_banner.hide()
         self.tabs = QTabWidget()
         base.addWidget(self.tabs)
         self.tab_labels = []
@@ -565,12 +595,24 @@ class MartWorkspace(QWidget):
         # Stage 1: DB Build, Load & Verify (db_tabs inside Stage 1)
         stage1_page = QWidget()
         stage1_lay = QVBoxLayout(stage1_page)
+        stage1_lay.setContentsMargins(0, 0, 0, 0)
+        stage1_lay.setSpacing(2)
         self.tabs.addTab(stage1_page, "")
         self.tab_labels.append((self.tabs, 0, 102))
         self.db_tabs = QTabWidget()
         stage1_lay.addWidget(self.db_tabs)
 
-        model_lay = self.group(self.db_tabs, 3)
+        model_page_lay = self.group(self.db_tabs, 3)
+        self.model_edit_tabs = QTabWidget()
+        def model_editor():
+            page = QWidget()
+            editor = QVBoxLayout(page)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(page)
+            self.model_edit_tabs.addTab(scroll, "")
+            return editor
+        model_lay = model_editor()
         source_row = QHBoxLayout()
         self.source_button = self.button(4, self.choose_source)
         self.sample_button = self.button(5, self.inspect_source)
@@ -582,12 +624,13 @@ class MartWorkspace(QWidget):
         source_row.addWidget(self.source_button)
         source_row.addWidget(self.sample_button)
         source_row.addWidget(self.wizard_button)
-        model_lay.addLayout(source_row)
         self.source = QLineEdit()
         self.source.setReadOnly(True)
-        model_lay.addWidget(self.source)
+        source_row.insertWidget(1, self.source, 2)
+        model_page_lay.addLayout(source_row)
+        model_page_lay.addWidget(self.model_edit_tabs, 1)
         self.source_preview = QTableWidget()
-        self.source_preview.setMaximumHeight(130)
+        self.source_preview.setFixedHeight(62)
         model_lay.addWidget(self.source_preview)
         form = QFormLayout()
         model_lay.addLayout(form)
@@ -609,6 +652,8 @@ class MartWorkspace(QWidget):
         ]:
             self.formrow(form, idx, w)
         form.addRow(self.duplicate_policy_label, self.duplicate_policy)
+        model_lay.addStretch()
+        model_lay = model_editor()
         self.dim_list = QListWidget()
         self.dim_list.setMaximumHeight(80)
         self.dim_list.currentRowChanged.connect(self._on_dimension_selected)
@@ -631,6 +676,8 @@ class MartWorkspace(QWidget):
         row.addWidget(self.button(16, self.add_dimension))
         row.addWidget(self.button(72, self.remove_dimension))
         model_lay.addLayout(row)
+        model_lay.addStretch()
+        model_lay = model_editor()
         self.metric_list = QListWidget()
         self.metric_list.setMaximumHeight(80)
         self.metric_list.currentRowChanged.connect(self._on_metric_selected)
@@ -662,8 +709,9 @@ class MartWorkspace(QWidget):
         row = QHBoxLayout()
         row.addWidget(self.button(24, self.add_metric))
         row.addWidget(self.button(72, self.remove_metric))
-        row.addWidget(self.button(25, self.save_model))
         model_lay.addLayout(row)
+        model_lay.addStretch()
+        model_page_lay.addWidget(self.button(25, self.save_model))
         load = self.group(self.db_tabs, 26)
         self.load_guide_label = QLabel()
         self.load_guide_label.setWordWrap(True)
@@ -691,6 +739,15 @@ class MartWorkspace(QWidget):
         load.addWidget(self.label(83))
         inspect = self.group(self.db_tabs, 30)
         inspect.addWidget(self.button(31, self.inspect_database))
+        from .mart_dimension_excel import export_dialog, import_dialog
+        dimension_actions = QHBoxLayout()
+        self.dimension_export = QPushButton()
+        self.dimension_export.clicked.connect(lambda: export_dialog(self))
+        self.dimension_import = QPushButton()
+        self.dimension_import.clicked.connect(lambda: import_dialog(self))
+        dimension_actions.addWidget(self.dimension_export)
+        dimension_actions.addWidget(self.dimension_import)
+        inspect.addLayout(dimension_actions)
         self.home_status = QLabel()
         inspect.addWidget(self.home_status)
         self.home = QTableWidget()
@@ -789,6 +846,9 @@ class MartWorkspace(QWidget):
         self.recipe_box = QGroupBox("데이터 마트 레시피 설계 · 실행 · 대사 검증")
         recipe_lay = QVBoxLayout(self.recipe_box)
         preset_row = QHBoxLayout()
+        self.profit_preview_btn = QPushButton("📊 거래선별 요약·비용 상세 함께 비교")
+        self.profit_preview_btn.clicked.connect(self.open_profit_preview)
+        preset_row.addWidget(self.profit_preview_btn)
         self.preset_wide_rollup_btn = QPushButton("📊 프리셋: 대분류 손익 요약 (Wide)")
         self.preset_wide_rollup_btn.clicked.connect(lambda: self.apply_recipe_preset("wide_rollup"))
         self.preset_long_detail_btn = QPushButton("🔎 프리셋: 원가 상세 계정전개 (Long, 0원 제외)")
@@ -960,6 +1020,7 @@ class MartWorkspace(QWidget):
         self.cancel = self.button(63, self.cancel_event.set)
         outer.addWidget(self.cancel)
         self.cancel.setEnabled(False)
+        self.cancel.hide()
         for widget in (self.fact, self.dim_name, self.metric_name, self.unit):
             widget.textChanged.connect(self._reset_declarations)
         for widget in (self.period, self.duplicate_policy, self.dim_authority, self.metric_col, self.kind):
@@ -982,13 +1043,31 @@ class MartWorkspace(QWidget):
             scroll.setWidget(page)
             tab_widget.insertTab(index, scroll, "")
 
-        for index in range(self.db_tabs.count()):
+        for index in range(1, self.db_tabs.count()):
             wrap_tab_scroll(self.db_tabs, index)
         for index in range(1, self.tabs.count()):
             wrap_tab_scroll(self.tabs, index)
 
     def apply_language(self, lang):
         self.language_code = lang if lang in _TEXT else "en"
+        export_label, import_label = {
+            "ko": ("차원 속성 Excel 내보내기", "차원 속성 Excel 가져오기"),
+            "en": ("Export dimension attributes to Excel", "Import dimension attributes from Excel"),
+            "pl": ("Eksport atrybutów wymiaru do Excela", "Import atrybutów wymiaru z Excela"),
+        }[self.language_code]
+        self.dimension_export.setText(export_label)
+        self.dimension_import.setText(import_label)
+        self.profit_preview_btn.setText({
+            "ko": "거래선 요약 · 비용 상세 비교",
+            "en": "Compare customer summary and cost detail",
+            "pl": "Porównaj podsumowanie klientów i szczegóły kosztów",
+        }[self.language_code])
+        for index, labels in enumerate((
+            {"ko": "원본과 기본 설정", "en": "Source and settings", "pl": "Źródło i ustawienia"},
+            {"ko": "차원", "en": "Dimensions", "pl": "Wymiary"},
+            {"ko": "지표", "en": "Measures", "pl": "Miary"},
+        )):
+            self.model_edit_tabs.setTabText(index, labels[self.language_code])
         if self.structure.columnCount() == 3:
             self.structure.setHorizontalHeaderLabels(self._structure_headers())
         if hasattr(self, "mapping_table") and self.mapping_table.columnCount() == 9:
@@ -1294,6 +1373,11 @@ class MartWorkspace(QWidget):
             picker.caption = self.t(71)
             picker.update_text()
         self.name.setPlaceholderText(self.t(2))
+        self.workspace_create_action.setText(self.t(1))
+        self.workspace_clone_action.setText({"ko": "설계도 복제", "en": "Clone blueprint", "pl": "Klonuj szablon"}[self.language_code])
+        self.workspaces.setPlaceholderText(self.t(0))
+        self.workspace_menu_button.setToolTip(self.t(0))
+        self.guide_button.setToolTip({"ko": "사용 안내", "en": "Help", "pl": "Pomoc"}[self.language_code])
         self.status.setText(self.t(67))
         if self.current and self.last_revision is not None:
             self.refresh_candidates(self.last_revision)
@@ -1310,10 +1394,11 @@ class MartWorkspace(QWidget):
                     if p.is_dir() and (p / "workspace.json").is_file()
                 )
             )
+        self.workspaces.setCurrentIndex(-1)
         if current:
             for i in range(self.workspaces.count()):
-                if self.workspaces.item(i).text() == current:
-                    self.workspaces.setCurrentRow(i)
+                if self.workspaces.itemText(i) == current:
+                    self.workspaces.setCurrentIndex(i)
                     break
         self.workspaces.blockSignals(False)
 
@@ -1397,6 +1482,12 @@ class MartWorkspace(QWidget):
                 self.inspect_database()
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.status.setText(self.t(70) + ": " + str(exc))
+
+    def _prompt_create_workspace(self):
+        name, ok = QInputDialog.getText(self, self.t(1), self.t(2))
+        if ok:
+            self.name.setText(name)
+            self.create_workspace()
 
     def create_workspace(self):
         name = self.name.text().strip()
@@ -1557,8 +1648,8 @@ class MartWorkspace(QWidget):
                 from dataclasses import replace
                 aligned_model = replace(
                     new_model,
-                    name=self.current.name if self.current else new_model.name,
-                    version="1",
+                    name=self.model.name if self.model else (self.current.name if self.current else new_model.name),
+                    version=self.model.version if self.model else new_model.version,
                 )
                 prev_model = self.model
                 self._wizard_source_delim = getattr(aligned_model, "source_delimiter", ",")
@@ -1578,6 +1669,8 @@ class MartWorkspace(QWidget):
         self._busy = True
         self.cancel_event.clear()
         self.edit_area.setEnabled(False)
+        self.workspace_controls.setEnabled(False)
+        self.cancel.setVisible(cancelable)
         self.cancel.setEnabled(cancelable)
         self.status.setText(self.t(68))
 
@@ -1591,7 +1684,9 @@ class MartWorkspace(QWidget):
         def finished():
             self._busy = False
             self.edit_area.setEnabled(True)
+            self.workspace_controls.setEnabled(True)
             self.cancel.setEnabled(False)
+            self.cancel.hide()
             if on_finished:
                 on_finished()
 
@@ -1811,7 +1906,7 @@ class MartWorkspace(QWidget):
         model_ver = getattr(self.model, "version", "1") if self.model else "1"
         try:
             model = MartModel(
-                self.current.name,
+                self.model.name if self.model else self.current.name,
                 self.fact.text().strip(),
                 tuple(self.dims),
                 tuple(self.metrics),
@@ -2073,6 +2168,14 @@ class MartWorkspace(QWidget):
 
         def done(result):
             catalog, sample, recon = result
+            export_fields = list(dict.fromkeys([*self.columns, *catalog.get("user_fields", [])]))
+            self.export_cols.set_options(export_fields)
+            self.group_cols.set_options(export_fields)
+            for combo in (self.filter_col, self.filter_col2):
+                selected = combo.currentText()
+                combo.clear()
+                combo.addItems([""] + export_fields)
+                combo.setCurrentText(selected)
             self.home_status.setText(
                 self.t(79) + ": " + str(catalog["revision"]) + " — " + self.t(81)
             )
@@ -2205,6 +2308,8 @@ class MartWorkspace(QWidget):
             for path in sorted(folder.glob("*/manifest.json")):
                 try:
                     data = json.loads(path.read_text(encoding="utf-8"))
+                    if data.get("comparison_only"):
+                        continue
                     candidate = data["candidate"]
                     stale = data["revision"] != revision
                     states = {
@@ -2592,6 +2697,11 @@ class MartWorkspace(QWidget):
                 numeric = [
                     m["column"] for m in model["measures"] if m["column"] in columns
                 ]
+                if manifest.get("recipe", {}).get("mode") == "long_detail":
+                    numeric = [
+                        col for col in columns
+                        if col == "amount" and col not in manifest["definition"].get("group_by", ())
+                    ]
                 target = publisher.resolve()
                 return sharepoint_m_code(
                     site, target["folder_url"], filename, columns, numeric
@@ -2698,6 +2808,7 @@ class MartWorkspace(QWidget):
                     "Kolejny miesiąc: [1-2. Ładowanie] / Osobna baza: [Klonuj Szablon] / Marty: [Krok 2 -> Krok 3]"
                 ),
             }.get(lang, f"✅ [{ws_name}] {scope_txt}")
+        self.workflow_guide_banner.setToolTip(msg)
         self.workflow_guide_banner.setText(msg)
 
     def clone_workspace_blueprint(self, new_name=None):
@@ -3133,6 +3244,8 @@ class MartWorkspace(QWidget):
         self.group_cols.set_values(list(recipe.group_by))
         if recipe.mode == "wide_raw" and recipe.columns:
             self.export_cols.set_values(list(recipe.columns))
+        elif recipe.mode == "long_detail":
+            self.export_cols.set_values(list(recipe.measures))
         elif recipe.mode == "wide_rollup" and recipe.include_non_monetary:
             self.export_cols.set_values(list(recipe.include_non_monetary))
         self.start.setText(recipe.period_start or "")
@@ -3143,6 +3256,11 @@ class MartWorkspace(QWidget):
         if isinstance(data, MartRecipe):
             self._apply_recipe_to_form(data)
 
+    def open_profit_preview(self):
+        from src.qt.widgets.profit_preview import open_profit_preview
+
+        open_profit_preview(self)
+
     def apply_recipe_preset(self, mode):
         if not self.model:
             self.status.setText(self.t(83))
@@ -3152,6 +3270,12 @@ class MartWorkspace(QWidget):
         if target:
             self._apply_recipe_to_form(target)
             self.status.setText(f"프리셋 적용됨: {target.name}")
+        elif mode == "long_detail":
+            self.status.setText({
+                "ko": "추천할 개별 비용이 없습니다. 비교 화면에서 비용 열을 직접 지정하세요.",
+                "en": "No individual costs suggested. Set cost roles in the comparison dialog.",
+                "pl": "Brak sugerowanych kosztów. Wybierz koszty w oknie porównania.",
+            }[self.language_code])
         return target
 
     def _recipe_from_ui(self):
@@ -3183,6 +3307,10 @@ class MartWorkspace(QWidget):
             group_by=tuple(self.group_cols.values),
             columns=tuple(self.export_cols.values) if mode == "wide_raw" else (),
             major_categories=majors,
+            measures=tuple(
+                col for col in self.export_cols.values
+                if col in {m.column for m in self.model.measures}
+            ) if mode == "long_detail" and self.model else (),
             exclude_zero=self.exclude_zero_check.isChecked(),
             apply_sign=self.apply_sign_check.isChecked(),
             include_non_monetary=non_mon_picked,

@@ -56,5 +56,7 @@ def create_or_get_app() -> QApplication:
 
     # Apply light palette and theme
     apply_light_palette(app)
-    app.setStyleSheet(get_application_stylesheet())
+    stylesheet = get_application_stylesheet()
+    if app.styleSheet() != stylesheet:
+        app.setStyleSheet(stylesheet)
     return app

@@ -1,4 +1,5 @@
 """Ownership marker and cross-process writer lock for mart workspaces."""
+import errno
 import json
 import os
 import uuid
@@ -6,9 +7,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+class WorkspaceBusyError(OSError):
+    """The workspace is currently reserved by another operation."""
+
+
 class WorkspaceStore:
     ENGINE = "data-refinery-mart"
     SCHEMA = 1
+    REPORT_CATALOG = 'report_catalog.json'
     BLUEPRINT_FILES = ("model.json", "mappings.json", "recipes.json", "ui.json")
 
     def __init__(self, root):
@@ -34,21 +40,38 @@ class WorkspaceStore:
         return data
 
     @contextmanager
-    def lock(self):
+    def lock(self, *, read_only=False):
         self.validate()
         path = self.root / ".writer.lock"
-        with path.open("a+b") as lock:
+        try:
+            lock_file = path.open("rb" if read_only else "a+b")
+        except FileNotFoundError:
+            if not read_only:
+                raise
+            # A copied workspace may have no lock file. DuckDB still enforces
+            # its database-file lock, and browsing must not create new files.
+            yield
+            return
+        with lock_file as lock:
             if os.name == "nt":
                 import msvcrt
                 lock.seek(0)
-                if not lock.read(1):
+                if not read_only and not lock.read(1):
                     lock.write(b"0")
                     lock.flush()
                 lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError as error:
+                    if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise WorkspaceBusyError('Workspace is in use') from error
+                    raise
             else:
                 import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise WorkspaceBusyError('Workspace is in use') from error
             try:
                 yield
             finally:

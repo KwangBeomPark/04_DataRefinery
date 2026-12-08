@@ -341,8 +341,11 @@ class DwhPipelineTab(QWidget):
         self.btn_workspace.clicked.connect(lambda: self.workspace_stack.setCurrentIndex(0))
         self.btn_legacy.clicked.connect(self._on_show_legacy)
         switch = QHBoxLayout()
+        switch.setContentsMargins(0, 0, 0, 0)
         switch.addWidget(self.btn_workspace)
         switch.addWidget(self.btn_legacy)
+        self.mart_workspace.workspace_controls.setParent(self)
+        switch.addWidget(self.mart_workspace.workspace_controls, 1)
         outer_layout.addLayout(switch)
         outer_layout.addWidget(self.workspace_stack, stretch=1)
 

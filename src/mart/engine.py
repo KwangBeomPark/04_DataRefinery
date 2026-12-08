@@ -5,10 +5,13 @@ import json
 import os
 import re
 import tempfile
+from contextlib import suppress
 from dataclasses import asdict
 from datetime import date
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
+
+from .sql_activity import SqlStatement, execute_visible
 
 EXPORT_SEMANTICS_VERSION = 2
 
@@ -25,6 +28,47 @@ _ACCOUNT_MAPPING_DDL = (
     'sort_order INTEGER NOT NULL,'
     'updated_at VARCHAR NOT NULL)'
 )
+
+
+class MeasurePrecisionError(ValueError):
+    def __init__(self, measure, source_line, fraction_digits, integer_digits):
+        self.measure = measure
+        self.source_line = source_line
+        self.fraction_digits = fraction_digits
+        self.integer_digits = integer_digits
+        super().__init__(
+            f'Decimal exceeds declared precision or scale in {measure.column!r}, CSV line {source_line}: '
+            f'needs {integer_digits} integer and {fraction_digits} decimal digits, '
+            f'configured DECIMAL({measure.precision},{measure.scale})'
+        )
+
+
+class DuplicateFactRowError(ValueError):
+    def __init__(self, period, source_lines):
+        self.period = period
+        self.source_lines = source_lines
+        super().__init__('Duplicate business row key in the same load scope')
+
+
+class MissingModelKeyError(ValueError):
+    def __init__(self, column, source_line, dimension=None):
+        self.column = column
+        self.source_line = source_line
+        self.dimension = dimension
+        super().__init__('Required key missing')
+
+
+def required_decimal_scale(number):
+    """Count the fractional digits needed to store a finite Decimal exactly."""
+    if not number:
+        return 0
+    parts = number.as_tuple()
+    exponent = parts.exponent
+    for digit in reversed(parts.digits):
+        if digit or exponent >= 0:
+            break
+        exponent += 1
+    return max(0, -exponent)
 
 
 def _json(value):
@@ -283,11 +327,18 @@ class MartEngine:
 
     def load_snapshot(self, model, files, scope, expected_files, complete=False, allow_empty=False, filter_scope=False):
         """Load a complete declared scope from verified, immutable local copies."""
+        with self.workspace.lock():
+            return self._load_snapshot_locked(model, files, scope, expected_files, complete, allow_empty, filter_scope)
+
+    def _load_snapshot_locked(self, model, files, scope, expected_files, complete=False, allow_empty=False,
+                              filter_scope=False, *, append_guard=None):
         if self.preflight is None:
             raise ValueError('Verified capacity preflight is required')
         if not complete:
             raise ValueError('Explicit completion declaration required')
         paths = [Path(path) for path in files]
+        if append_guard is not None and (len(paths) != 1 or filter_scope or allow_empty):
+            raise ValueError('Monthly append expects one complete source file')
         if len({p.name for p in paths}) != len(paths) or sorted(p.name for p in paths) != sorted(expected_files):
             raise ValueError('Input file set differs from completion declaration')
         scope_columns = (model.period_column,) + tuple(model.partition_columns)
@@ -297,147 +348,172 @@ class MartEngine:
         required = self._validate_model(model)
         model_text = _model(model)
         scope_text = _json(scope)
-        with self.workspace.lock():
-            size = sum(p.stat().st_size for p in paths)
-            decision = self._capacity('load', size, files=tuple(paths), model=model, scope=dict(scope))
-            if not isinstance(decision, dict) or decision.get('allowed') is not True:
-                raise ValueError('Capacity preflight did not permit writing: ' + str(decision.get('reason', 'unknown') if isinstance(decision, dict) else 'unknown'))
-            staging = self.workspace.root / 'staging'
-            staging.mkdir(exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=staging, prefix='load-') as tmp:
-                copies = []
-                hashes = []
-                for index, path in enumerate(paths):
-                    before = _hash_file(path)
-                    if decision.get('input_hashes') is not None and before != decision['input_hashes'][index]:
-                        raise ValueError('Input changed after capacity inspection')
-                    copy = Path(tmp) / (str(index) + '.csv')
-                    digest = hashlib.sha256()
-                    with path.open('rb') as inp, copy.open('xb') as out:
-                        while chunk := inp.read(1024 * 1024):
-                            self._remaining(copy)
-                            out.write(chunk)
-                            digest.update(chunk)
-                    if before != digest.hexdigest() or before != _hash_file(path):
-                        raise ValueError('Input changed during copy')
-                    copies.append(copy)
-                    hashes.append(before)
-                fingerprint = hashlib.sha256(_json([model_text, sorted(hashes)]).encode()).hexdigest()
-                archive = self.workspace.root / 'inputs'
-                archive.mkdir(exist_ok=True)
-                for copy, digest in zip(copies, hashes):
-                    retained = archive / (digest + '.csv')
-                    if retained.exists():
-                        if _hash_file(retained) != digest:
-                            raise ValueError('Retained input integrity failure')
-                    else:
-                        os.replace(copy, retained)
-                copies = [archive / (digest + '.csv') for digest in hashes]
-                db = self._connect(create=True)
-                try:
-                    db.execute('BEGIN')
-                    saved = db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
-                    if saved:
-                        saved_dict = _normalize_model_dict(json.loads(saved[0]))
-                        curr_dict = _normalize_model_dict(json.loads(model_text))
-                        if saved_dict != curr_dict:
-                            raise ValueError('Model changes require a new workspace')
-                    existing_kind = _period_granularity(db, model.period_column)
-                    if existing_kind is not None and period_kind != existing_kind:
-                        raise ValueError('Period granularity must remain consistent')
-                    previous = db.execute('SELECT fingerprint,contributors FROM mart_scopes WHERE scope=?', [scope_text]).fetchone()
-                    contributors = sorted(p.name for p in paths)
-                    if previous:
-                        old_contributors = json.loads(previous[1])
-                        if (len(old_contributors) > 1 or len(contributors) > 1) and old_contributors != contributors:
-                            raise ValueError('Existing multi-file contribution set changed')
-                    if previous and previous[0] == fingerprint:
-                        revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
-                        for source in paths:
-                            db.execute('INSERT INTO mart_inputs VALUES (?) ON CONFLICT DO NOTHING', [str(source.resolve())])
-                        if any(_hash_file(path) != digest for path, digest in zip(paths, hashes)) or any(_hash_file(path) != digest for path, digest in zip(copies, hashes)):
-                            raise ValueError('Input changed before commit')
-                        self._remaining(self.workspace.root)
-                        db.execute('COMMIT')
-                        return {'revision': revision, 'changed': False}
-                    if not saved:
-                        self._create_model(db, model, model_text)
-                    columns = sorted(required)
-                    fields = ','.join(_ident(c) + ' VARCHAR' for c in columns)
-                    extra = ','.join(_ident('_nk_' + d.name) + ' VARCHAR,' + _ident('_attr_' + d.name) + ' VARCHAR' for d in model.dimensions)
-                    sum_policy = getattr(model, 'duplicate_grain_policy', 'reject') == 'sum'
-                    target_stage = 'raw_stage' if sum_policy else 'stage'
-                    if sum_policy:
-                        db.execute('CREATE TEMP TABLE raw_stage(row_key VARCHAR,payload VARCHAR,' + fields + ',' + extra + ')')
-                    else:
-                        db.execute('CREATE TEMP TABLE stage(row_key VARCHAR PRIMARY KEY,payload VARCHAR,' + fields + ',' + extra + ')')
-                    batch = []
-                    count = 0
-                    for copy in copies:
-                        with copy.open(encoding=getattr(model, 'source_encoding', 'utf-8-sig') or 'utf-8-sig', newline='') as source:
-                            reader = csv.DictReader(source, delimiter=getattr(model, 'source_delimiter', ',') or ',', strict=True)
-                            if reader.fieldnames is None or len(set(reader.fieldnames)) != len(reader.fieldnames) or set(reader.fieldnames) != required:
-                                raise ValueError('Input schema differs from declared roles')
-                            for row in reader:
-                                if filter_scope:
-                                    if None in row or any(v is None for v in row.values()):
-                                        raise ValueError('Malformed CSV row')
-                                    if any(row[k] != str(scope[k]) for k in scope_columns):
-                                        continue
-                                self._validate_row(row, model, scope, scope_columns)
-                                key = _json([row[k] for k in model.row_key_columns])
-                                extras = []
-                                for dim in model.dimensions:
-                                    extras.extend((_json([row[k] for k in dim.key_columns]), _json({k: row[k] for k in dim.attributes})))
-                                payload = {k: row[k] for k in set(scope_columns) | set(model.row_key_columns)}
-                                batch.append((key, _json(payload), *(row[c] for c in columns), *extras))
-                                count += 1
-                                if len(batch) >= 1000:
-                                    self._remaining(self.workspace.root)
-                                    self._insert_stage(db, batch, table_name=target_stage)
-                                    batch.clear()
-                    if batch:
-                        self._insert_stage(db, batch, table_name=target_stage)
-                    if count == 0 and not allow_empty:
-                        raise ValueError('Empty snapshot requires explicit declaration')
-                    if sum_policy:
-                        count = self._aggregate_raw_stage(db, model, columns, fields, extra)
-                    revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0]) + 1
-                    self._remaining(self.workspace.root)
-                    fact = _ident('fact_' + model.fact_table)
-                    self._archive_scope(db, model, scope_text, revision)
-                    self._merge_dimensions(db, model, revision)
-                    db.execute('DELETE FROM ' + fact + ' WHERE scope=?', [scope_text])
-                    joins = []
-                    for index, dim in enumerate(model.dimensions):
-                        joins.append(' JOIN mart_dimensions d' + str(index) + ' ON d' + str(index) + '.dimension=? AND d' + str(index) + '.natural_key=s.' + _ident('_nk_' + dim.name))
-                    keys = ['d' + str(i) + '.sk' for i in range(len(model.dimensions))]
-                    values = ['CAST(NULLIF(s.' + _ident(m.column) + ", '') AS DECIMAL(" + str(m.precision) + ',' + str(m.scale) + '))' for m in model.measures]
-                    db.execute('INSERT INTO ' + fact + ' SELECT ?,s.row_key,s.payload,' + ','.join(keys + values) + ' FROM stage s' + ''.join(joins), [scope_text, *(d.name for d in model.dimensions)])
-                    controls = self._scope_controls(db, model, scope_text)
-                    expected = self._stage_controls(db, model)
-                    if controls != expected:
-                        raise ValueError('Source and loaded controls differ')
-                    db.execute('DELETE FROM mart_scopes WHERE scope=?', [scope_text])
-                    db.execute('INSERT INTO mart_scopes VALUES (?,?,?,?,?)', [scope_text, fingerprint, count, _json(controls), _json(contributors)])
-                    db.execute('INSERT INTO mart_history VALUES (?,?,?,?,?,?)', [revision, scope_text, fingerprint, count, _json(controls), _json(sorted(hashes))])
+        size = sum(p.stat().st_size for p in paths)
+        decision = self._capacity('load', size, files=tuple(paths), model=model,
+                                  scope=dict(scope), filter_scope=filter_scope)
+        if not isinstance(decision, dict) or decision.get('allowed') is not True:
+            raise ValueError('Capacity preflight did not permit writing: ' + str(decision.get('reason', 'unknown') if isinstance(decision, dict) else 'unknown'))
+        staging = self.workspace.root / 'staging'
+        staging.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=staging, prefix='load-') as tmp:
+            copies = []
+            hashes = []
+            for index, path in enumerate(paths):
+                before = _hash_file(path)
+                if append_guard is not None and before != append_guard['sha256']:
+                    raise ValueError('검사 후 원본 CSV가 변경되었습니다. 다시 검사하세요.')
+                if decision.get('input_hashes') is not None and before != decision['input_hashes'][index]:
+                    raise ValueError('Input changed after capacity inspection')
+                copy = Path(tmp) / (str(index) + '.csv')
+                digest = hashlib.sha256()
+                with path.open('rb') as inp, copy.open('xb') as out:
+                    while chunk := inp.read(1024 * 1024):
+                        self._remaining(copy)
+                        out.write(chunk)
+                        digest.update(chunk)
+                if before != digest.hexdigest() or before != _hash_file(path):
+                    raise ValueError('Input changed during copy')
+                copies.append(copy)
+                hashes.append(before)
+            fingerprint = hashlib.sha256(_json([model_text, sorted(hashes)]).encode()).hexdigest()
+            archive = self.workspace.root / 'inputs'
+            archive.mkdir(exist_ok=True)
+            for copy, digest in zip(copies, hashes):
+                retained = archive / (digest + '.csv')
+                if retained.exists():
+                    if _hash_file(retained) != digest:
+                        raise ValueError('Retained input integrity failure')
+                else:
+                    os.replace(copy, retained)
+            copies = [archive / (digest + '.csv') for digest in hashes]
+            db = self._connect(create=True)
+            outcome = None
+            try:
+                db.execute('BEGIN')
+                saved = db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
+                if append_guard is not None:
+                    meta = dict(db.execute("SELECT key,value FROM mart_meta WHERE key IN ('workspace_id','revision')").fetchall())
+                    if (not saved or meta['workspace_id'] != append_guard['workspace']
+                            or int(meta['revision']) != append_guard['revision']):
+                        raise ValueError('DB가 검사한 상태와 달라졌습니다. 다시 검사하세요.')
+                if saved:
+                    saved_dict = _normalize_model_dict(json.loads(saved[0]))
+                    curr_dict = _normalize_model_dict(json.loads(model_text))
+                    if saved_dict != curr_dict:
+                        raise ValueError('Model changes require a new workspace')
+                existing_kind = _period_granularity(db, model.period_column)
+                if existing_kind is not None and period_kind != existing_kind:
+                    raise ValueError('Period granularity must remain consistent')
+                previous = db.execute('SELECT fingerprint,contributors FROM mart_scopes WHERE scope=?', [scope_text]).fetchone()
+                if append_guard is not None and (previous or db.execute(
+                        'SELECT 1 FROM ' + _ident('fact_' + model.fact_table) + ' WHERE scope=? LIMIT 1', [scope_text]).fetchone()):
+                    raise ValueError('이미 데이터가 있는 월입니다. 기존 월을 교체할 수 없습니다.')
+                contributors = sorted(p.name for p in paths)
+                if previous:
+                    old_contributors = json.loads(previous[1])
+                    if (len(old_contributors) > 1 or len(contributors) > 1) and old_contributors != contributors:
+                        raise ValueError('Existing multi-file contribution set changed')
+                if previous and previous[0] == fingerprint:
+                    revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
                     for source in paths:
                         db.execute('INSERT INTO mart_inputs VALUES (?) ON CONFLICT DO NOTHING', [str(source.resolve())])
-                    db.execute("UPDATE mart_meta SET value=? WHERE key='revision'", [str(revision)])
-                    self._sync_mappings_json_to_db(db, model)
                     if any(_hash_file(path) != digest for path, digest in zip(paths, hashes)) or any(_hash_file(path) != digest for path, digest in zip(copies, hashes)):
                         raise ValueError('Input changed before commit')
                     self._remaining(self.workspace.root)
                     db.execute('COMMIT')
-                    return {'revision': revision, 'changed': True, 'rows': count, 'controls': controls}
-                except Exception:
+                    outcome = {'revision': revision, 'changed': False}
+                    return outcome
+                if not saved:
+                    self._create_model(db, model, model_text)
+                columns = sorted(required)
+                fields = ','.join(_ident(c) + ' VARCHAR' for c in columns)
+                extra = ','.join(_ident('_nk_' + d.name) + ' VARCHAR,' + _ident('_attr_' + d.name) + ' VARCHAR' for d in model.dimensions)
+                sum_policy = getattr(model, 'duplicate_grain_policy', 'reject') == 'sum'
+                target_stage = 'raw_stage' if sum_policy else 'stage'
+                if sum_policy:
+                    db.execute('CREATE TEMP TABLE raw_stage(row_key VARCHAR,payload VARCHAR,' + fields + ',' + extra + ')')
+                else:
+                    db.execute('CREATE TEMP TABLE stage(row_key VARCHAR PRIMARY KEY,payload VARCHAR,' + fields + ',' + extra + ')')
+                batch = []
+                lines = []
+                count = 0
+                for copy in copies:
+                    with copy.open(encoding=getattr(model, 'source_encoding', 'utf-8-sig') or 'utf-8-sig', newline='') as source:
+                        reader = csv.DictReader(source, delimiter=getattr(model, 'source_delimiter', ',') or ',', strict=True)
+                        if reader.fieldnames is None or len(set(reader.fieldnames)) != len(reader.fieldnames) or set(reader.fieldnames) != required:
+                            raise ValueError('Input schema differs from declared roles')
+                        for row in reader:
+                            if filter_scope:
+                                if None in row or any(v is None for v in row.values()):
+                                    raise ValueError('Malformed CSV row')
+                                if any(row[k] != str(scope[k]) for k in scope_columns):
+                                    continue
+                            self._validate_row(row, model, scope, scope_columns, reader.line_num)
+                            key = _json([row[k] for k in model.row_key_columns])
+                            extras = []
+                            for dim in model.dimensions:
+                                extras.extend((_json([row[k] for k in dim.key_columns]), _json({k: row[k] for k in dim.attributes})))
+                            payload = {k: row[k] for k in set(scope_columns) | set(model.row_key_columns)}
+                            batch.append((key, _json(payload), *(row[c] for c in columns), *extras))
+                            lines.append(reader.line_num)
+                            count += 1
+                            if len(batch) >= 1000:
+                                self._remaining(self.workspace.root)
+                                self._insert_stage(db, batch, table_name=target_stage,
+                                                   period=str(scope[model.period_column]), source_lines=lines)
+                                batch.clear()
+                                lines.clear()
+                if batch:
+                    self._insert_stage(db, batch, table_name=target_stage,
+                                       period=str(scope[model.period_column]), source_lines=lines)
+                if count == 0 and not allow_empty:
+                    raise ValueError('Empty snapshot requires explicit declaration')
+                if sum_policy:
+                    count = self._aggregate_raw_stage(db, model, columns, fields, extra)
+                revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0]) + 1
+                self._remaining(self.workspace.root)
+                fact = _ident('fact_' + model.fact_table)
+                self._archive_scope(db, model, scope_text, revision)
+                self._merge_dimensions(db, model, revision, preserve_attributes=append_guard is not None)
+                db.execute('DELETE FROM ' + fact + ' WHERE scope=?', [scope_text])
+                joins = []
+                for index, dim in enumerate(model.dimensions):
+                    joins.append(' JOIN mart_dimensions d' + str(index) + ' ON d' + str(index) + '.dimension=? AND d' + str(index) + '.natural_key=s.' + _ident('_nk_' + dim.name))
+                keys = ['d' + str(i) + '.sk' for i in range(len(model.dimensions))]
+                values = ['CAST(NULLIF(s.' + _ident(m.column) + ", '') AS DECIMAL(" + str(m.precision) + ',' + str(m.scale) + '))' for m in model.measures]
+                execute_visible(db, 'fact_load', 'INSERT INTO ' + fact + ' SELECT ?,s.row_key,s.payload,'
+                                + ','.join(keys + values) + ' FROM stage s' + ''.join(joins),
+                                [scope_text, *(d.name for d in model.dimensions)])
+                controls = self._scope_controls(db, model, scope_text)
+                expected = self._stage_controls(db, model)
+                if controls != expected:
+                    raise ValueError('Source and loaded controls differ')
+                db.execute('DELETE FROM mart_scopes WHERE scope=?', [scope_text])
+                db.execute('INSERT INTO mart_scopes VALUES (?,?,?,?,?)', [scope_text, fingerprint, count, _json(controls), _json(contributors)])
+                db.execute('INSERT INTO mart_history VALUES (?,?,?,?,?,?)', [revision, scope_text, fingerprint, count, _json(controls), _json(sorted(hashes))])
+                for source in paths:
+                    db.execute('INSERT INTO mart_inputs VALUES (?) ON CONFLICT DO NOTHING', [str(source.resolve())])
+                db.execute("UPDATE mart_meta SET value=? WHERE key='revision'", [str(revision)])
+                self._sync_mappings_json_to_db(db, model)
+                if any(_hash_file(path) != digest for path, digest in zip(paths, hashes)) or any(_hash_file(path) != digest for path, digest in zip(copies, hashes)):
+                    raise ValueError('Input changed before commit')
+                self._remaining(self.workspace.root)
+                db.execute('COMMIT')
+                outcome = {'revision': revision, 'changed': True, 'rows': count, 'controls': controls}
+                return outcome
+            except Exception:
+                with suppress(Exception):
                     db.execute('ROLLBACK')
-                    raise
-                finally:
+                raise
+            finally:
+                try:
                     db.close()
+                except Exception as error:
+                    if outcome is not None:
+                        outcome['close_warning'] = str(error)
 
     @staticmethod
-    def _insert_stage(db, batch, table_name='stage'):
+    def _insert_stage(db, batch, table_name='stage', *, period='', source_lines=()):
         import duckdb
         try:
             import pyarrow as pa
@@ -449,6 +525,13 @@ class MartEngine:
             finally:
                 db.unregister('_mart_stage_batch')
         except duckdb.ConstraintException as exc:
+            # Report a duplicate only if DuckDB identified a primary/unique key
+            # and the reported key is one of the actual fact keys in this batch.
+            _, marker, reported = str(exc).partition('PRIMARY KEY or UNIQUE constraint violation: duplicate key ')
+            if table_name == 'stage' and marker and period:
+                matches = [line for record, line in zip(batch, source_lines) if reported == '"' + record[0] + '"']
+                if matches:
+                    raise DuplicateFactRowError(period, tuple(matches[:2])) from exc
             raise ValueError('Duplicate business row key or invalid staged row') from exc
 
     @staticmethod
@@ -477,14 +560,18 @@ class MartEngine:
         return db.execute('SELECT COUNT(*) FROM stage').fetchone()[0]
 
     @staticmethod
-    def _validate_row(row, model, scope, scope_columns):
+    def _validate_row(row, model, scope, scope_columns, source_line):
         if None in row or any(v is None for v in row.values()):
             raise ValueError('Malformed CSV row')
         if any(row[k] != str(scope[k]) for k in scope_columns):
             raise ValueError('Input row outside declared scope')
-        for key in set(model.row_key_columns).union(*(set(d.key_columns) for d in model.dimensions)):
+        keys = {key: None for key in model.row_key_columns}
+        for dim in model.dimensions:
+            for key in dim.key_columns:
+                keys.setdefault(key, dim.name)
+        for key, dimension in keys.items():
             if not row[key].strip():
-                raise ValueError('Required key missing')
+                raise MissingModelKeyError(key, source_line, dimension)
         for dim in model.dimensions:
             if dim.authority_column:
                 value = row[dim.authority_column]
@@ -504,13 +591,13 @@ class MartEngine:
                     number = Decimal(value)
                     if not number.is_finite():
                         raise ValueError('Decimal exceeds declared precision or scale')
-                    if number.as_tuple().exponent < -measure.scale:
-                        norm = number.normalize()
-                        if norm.as_tuple().exponent < -measure.scale:
-                            raise ValueError('Decimal exceeds declared precision or scale')
-                        number = norm
-                    if number.copy_abs() >= Decimal(10) ** (measure.precision - measure.scale):
-                        raise ValueError('Decimal exceeds declared precision or scale')
+                    integer_digits = max(0, number.adjusted() + 1) if number else 0
+                    strip_zeros = number.as_tuple().exponent < -measure.scale
+                    if integer_digits > measure.precision - measure.scale or strip_zeros:
+                        fraction_digits = required_decimal_scale(number)
+                        if fraction_digits > measure.scale or integer_digits > measure.precision - measure.scale:
+                            raise MeasurePrecisionError(measure, source_line, fraction_digits, integer_digits)
+                        number = number.normalize()
                     row[measure.column] = format(number, 'f')
                 except InvalidOperation as exc:
                     raise ValueError('Invalid decimal') from exc
@@ -518,15 +605,23 @@ class MartEngine:
     @staticmethod
     def _create_model(db, model, model_text):
         db.execute("INSERT INTO mart_meta VALUES ('model', ?)", [model_text])
-        for dim in model.dimensions:
-            cols = ','.join(_ident(c) + ' VARCHAR' for c in (*dim.key_columns, *dim.attributes))
-            db.execute('CREATE TABLE ' + _ident('dim_' + dim.name) + ' (sk BIGINT PRIMARY KEY,' + cols + ')')
-        fields = [_ident('dim_' + d.name + '_sk') + ' BIGINT NOT NULL REFERENCES ' + _ident('dim_' + d.name) + '(sk)' for d in model.dimensions]
-        fields += [_ident(m.name) + f' DECIMAL({m.precision},{m.scale})' for m in model.measures]
-        db.execute('CREATE TABLE ' + _ident('fact_' + model.fact_table) + ' (scope VARCHAR NOT NULL,row_key VARCHAR NOT NULL,payload VARCHAR NOT NULL,' + ','.join(fields) + ', PRIMARY KEY(scope,row_key))')
+        for statement in MartEngine.schema_sql(model):
+            execute_visible(db, statement.purpose, statement.sql, subject=statement.subject)
 
     @staticmethod
-    def _merge_dimensions(db, model, revision):
+    def schema_sql(model):
+        for dim in model.dimensions:
+            cols = ',\n  '.join(_ident(c) + ' VARCHAR' for c in (*dim.key_columns, *dim.attributes))
+            yield SqlStatement('dimension', 'CREATE TABLE ' + _ident('dim_' + dim.name)
+                               + ' (\n  sk BIGINT PRIMARY KEY,\n  ' + cols + '\n)', dim.name)
+        fields = [_ident('dim_' + d.name + '_sk') + ' BIGINT NOT NULL REFERENCES ' + _ident('dim_' + d.name) + '(sk)' for d in model.dimensions]
+        fields += [_ident(m.name) + f' DECIMAL({m.precision},{m.scale})' for m in model.measures]
+        yield SqlStatement('fact', 'CREATE TABLE ' + _ident('fact_' + model.fact_table)
+                           + ' (\n  scope VARCHAR NOT NULL,\n  row_key VARCHAR NOT NULL,\n  payload VARCHAR NOT NULL,\n  '
+                           + ',\n  '.join(fields) + ',\n  PRIMARY KEY(scope,row_key)\n)', model.fact_table)
+
+    @staticmethod
+    def _merge_dimensions(db, model, revision, *, preserve_attributes=False):
         sum_policy = getattr(model, 'duplicate_grain_policy', 'reject') == 'sum'
         for dim in model.dimensions:
             nk = _ident('_nk_' + dim.name)
@@ -542,6 +637,11 @@ class MartEngine:
                 if conflict:
                     raise ValueError('Conflicting attributes at same authority')
             db.execute('CREATE OR REPLACE TEMP TABLE dim_candidates AS SELECT DISTINCT ' + nk + ' AS nk,' + attr + ' AS attrs,' + authority + ' AS authority FROM stage QUALIFY ROW_NUMBER() OVER (PARTITION BY ' + nk + ' ORDER BY ' + authority + ' DESC)=1')
+            if preserve_attributes and dim.authority_column and db.execute(
+                    'SELECT 1 FROM dim_candidates c JOIN mart_dimensions d ON d.dimension=? AND d.natural_key=c.nk '
+                    'WHERE c.authority>d.authority AND c.attrs<>d.attributes LIMIT 1', [dim.name],
+            ).fetchone():
+                raise ValueError(f'{dim.name} 차원의 기존 원본 속성이 달라졌습니다. 해당 값을 확인한 뒤 다시 검사하세요.')
             if not sum_policy:
                 conflict = db.execute('SELECT 1 FROM dim_candidates c JOIN mart_dimensions d ON d.dimension=? AND d.natural_key=c.nk WHERE d.authority=c.authority AND d.attributes<>c.attrs LIMIT 1', [dim.name]).fetchone()
                 if conflict:
@@ -549,7 +649,10 @@ class MartEngine:
             db.execute('INSERT INTO mart_audit_dimensions SELECT ?,d.* FROM mart_dimensions d JOIN dim_candidates c ON d.dimension=? AND d.natural_key=c.nk WHERE c.authority>d.authority', [revision, dim.name])
             db.execute('UPDATE mart_dimensions SET attributes=c.attrs,authority=c.authority FROM dim_candidates c WHERE dimension=? AND natural_key=c.nk AND c.authority>mart_dimensions.authority', [dim.name])
             max_sk = db.execute('SELECT COALESCE(MAX(sk),0) FROM mart_dimensions WHERE dimension=?', [dim.name]).fetchone()[0]
-            db.execute('INSERT INTO mart_dimensions SELECT ?,c.nk,?+ROW_NUMBER() OVER (ORDER BY c.nk),c.attrs,c.authority FROM dim_candidates c LEFT JOIN mart_dimensions d ON d.dimension=? AND d.natural_key=c.nk WHERE d.sk IS NULL', [dim.name, max_sk, dim.name])
+            execute_visible(db, 'natural_key',
+                            'INSERT INTO mart_dimensions SELECT ?,c.nk,?+ROW_NUMBER() OVER (ORDER BY c.nk),c.attrs,c.authority '
+                            'FROM dim_candidates c LEFT JOIN mart_dimensions d ON d.dimension=? AND d.natural_key=c.nk WHERE d.sk IS NULL',
+                            [dim.name, max_sk, dim.name])
             table = _ident('dim_' + dim.name)
             # Update only touched members and insert new ones without renumbering.
             if dim.attributes:
@@ -619,25 +722,58 @@ class MartEngine:
         db.execute('INSERT INTO mart_audit_batches VALUES (?,?,?,?,?)', [revision, scope, count, copied_hash, _json(expected)])
 
     @staticmethod
-    def _scope_controls(db, model, scope_text):
-        expressions = ['COUNT(*)'] + ['SUM(' + _ident(m.name) + ')' for m in model.measures]
-        result = db.execute('SELECT ' + ','.join(expressions) + ' FROM ' + _ident('fact_' + model.fact_table) + ' WHERE scope=?', [scope_text]).fetchone()
-        return {'rows': result[0], 'sums': {m.name: str(value) if value is not None else None for m, value in zip(model.measures, result[1:])}}
+    def _fact_controls_sql(model):
+        return ','.join(['COUNT(*)', *('SUM(' + _ident(m.name) + ')' for m in model.measures)])
+
+    @staticmethod
+    def _format_fact_controls(model, values):
+        return {'rows': values[0], 'sums': {m.name: str(value) if value is not None else None for m, value in zip(model.measures, values[1:])}}
+
+    @classmethod
+    def _scope_controls(cls, db, model, scope_text):
+        values = db.execute('SELECT ' + cls._fact_controls_sql(model) + ' FROM ' + _ident('fact_' + model.fact_table)
+                            + ' WHERE scope=?', [scope_text]).fetchone()
+        return cls._format_fact_controls(model, values)
 
     def catalog(self):
         with self.workspace.lock():
             db = self._connect()
             try:
-                model = db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
-                if model:
-                    _period_granularity(db, json.loads(model[0])['period_column'])
-                revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
-                scopes = db.execute('SELECT scope,row_count FROM mart_scopes ORDER BY scope').fetchall()
-                columns = db.execute("SELECT table_name,column_name,data_type FROM information_schema.columns WHERE table_schema='main' ORDER BY table_name,ordinal_position").fetchall()
-                constraints = db.execute("SELECT table_name,constraint_type,constraint_column_names,referenced_table,referenced_column_names FROM duckdb_constraints() WHERE schema_name='main' AND constraint_type IN ('PRIMARY KEY','FOREIGN KEY')").fetchall()
-                return {'revision': revision, 'model': json.loads(model[0]) if model else None, 'scopes': [{'scope': json.loads(s), 'rows': n} for s, n in scopes], 'columns': columns, 'constraints': constraints}
+                return self._catalog(db)
             finally:
                 db.close()
+
+    def _catalog(self, db):
+        saved = db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
+        model = json.loads(saved[0]) if saved else None
+        if model:
+            _period_granularity(db, model['period_column'])
+        revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
+        scopes = db.execute('SELECT scope,row_count FROM mart_scopes ORDER BY scope').fetchall()
+        columns = db.execute("SELECT table_name,column_name,data_type FROM information_schema.columns WHERE table_schema='main' ORDER BY table_name,ordinal_position").fetchall()
+        constraints = db.execute("SELECT table_name,constraint_type,constraint_column_names,referenced_table,referenced_column_names FROM duckdb_constraints() WHERE schema_name='main' AND constraint_type IN ('PRIMARY KEY','FOREIGN KEY')").fetchall()
+        user_fields = list(self._user_field_joins(db, model)[1]) if model else []
+        return {'user_fields': user_fields, 'revision': revision, 'model': model, 'scopes': [{'scope': json.loads(s), 'rows': n} for s, n in scopes], 'columns': columns, 'constraints': constraints}
+
+    @staticmethod
+    def _user_field_joins(db, model):
+        exists = db.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='mart_user_fields'").fetchone()[0]
+        if not exists:
+            return [], {}
+        fields = db.execute('SELECT dimension,name FROM mart_user_fields ORDER BY dimension,name').fetchall()
+        joins, expressions = [], {}
+        dimensions = {d['name']: i for i, d in enumerate(model['dimensions'])}
+        for index, (dimension, name) in enumerate(fields):
+            if dimension not in dimensions:
+                raise ValueError('Unknown user field dimension')
+            dim_index = dimensions[dimension]
+            d, v = 'ud' + str(index), 'uv' + str(index)
+            literal_dim = "'" + dimension.replace("'", "''") + "'"
+            literal_name = "'" + name.replace("'", "''") + "'"
+            joins.append(' LEFT JOIN mart_dimensions ' + d + ' ON ' + d + '.dimension=' + literal_dim + ' AND ' + d + '.sk=d' + str(dim_index) + '.sk')
+            joins.append(' LEFT JOIN mart_user_values ' + v + ' ON ' + v + '.dimension=' + literal_dim + ' AND ' + v + '.natural_key=' + d + '.natural_key AND ' + v + '.name=' + literal_name)
+            expressions[name] = 'COALESCE(' + v + ".value,'')"
+        return joins, expressions
 
     @staticmethod
     def _rows_query(db, model, scope=None, limit=None, offset=0):
@@ -659,6 +795,11 @@ class MartEngine:
                         fields.append('d' + str(index) + '.' + _ident(column))
                         output.append(column)
                         assigned.add(column)
+        user_joins, user_expressions = MartEngine._user_field_joins(db, model)
+        joins.extend(user_joins)
+        for name, expression in user_expressions.items():
+            fields.append(expression)
+            output.append(name)
         for measure in model['measures']:
             fields.append('f.' + _ident(measure['name']))
             output.append(measure['column'])
@@ -699,27 +840,29 @@ class MartEngine:
                 db.close()
 
     def reconcile(self):
-        from .model import model_from_dict
         with self.workspace.lock():
             db = self._connect()
             try:
-                saved = db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
-                if not saved:
-                    raise ValueError('No model has been loaded into this workspace')
-                model = model_from_dict(json.loads(saved[0]))
-                from .model import validate_column_roles
-                validate_column_roles(model)
-                _period_granularity(db, model.period_column)
-                revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
-                scopes = db.execute('SELECT scope,controls FROM mart_scopes ORDER BY scope').fetchall()
-                result = []
-                for scope, expected in scopes:
-                    actual = self._scope_controls(db, model, scope)
-                    expected = json.loads(expected)
-                    result.append({'scope': json.loads(scope), 'expected': expected, 'actual': actual, 'matches': expected == actual})
-                return {'revision': revision, 'scopes': result, 'matches': all(item['matches'] for item in result)}
+                return self._reconcile(db)
             finally:
                 db.close()
+
+    def _reconcile(self, db):
+        from .model import model_from_dict, validate_column_roles
+        saved = db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
+        if not saved:
+            raise ValueError('No model has been loaded into this workspace')
+        model = model_from_dict(json.loads(saved[0]))
+        validate_column_roles(model)
+        _period_granularity(db, model.period_column)
+        revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
+        scopes = db.execute('SELECT scope,controls FROM mart_scopes ORDER BY scope').fetchall()
+        result = []
+        for scope, expected in scopes:
+            actual = self._scope_controls(db, model, scope)
+            expected = json.loads(expected)
+            result.append({'scope': json.loads(scope), 'expected': expected, 'actual': actual, 'matches': expected == actual})
+        return {'revision': revision, 'scopes': result, 'matches': all(item['matches'] for item in result)}
 
     @staticmethod
     def _build_filtered_source(db, model, requested_columns, filters, period_start, period_end, scope):
@@ -741,18 +884,22 @@ class MartEngine:
                 for column in dim[role]:
                     if column not in expressions:
                         expressions[column] = 'd' + str(index) + '.' + _ident(column)
+        user_joins, user_expressions = MartEngine._user_field_joins(db, model)
+        joins.extend(user_joins)
+        expressions.update(user_expressions)
         for measure in model['measures']:
             expressions[measure['column']] = 'f.' + _ident(measure['name'])
         requested = set(requested_columns) | {c for c, _ in filters} | {model['period_column']}
         if not requested <= expressions.keys():
             raise ValueError('Unknown export field or filter')
-        inner = ','.join(expr + ' AS ' + _ident(column) for column, expr in expressions.items())
-        from_sql = ' FROM (SELECT ' + inner + ' FROM ' + _ident('fact_' + model['fact_table']) + ' f' + ''.join(joins)
+        inner = ',\n    '.join(expr + ' AS ' + _ident(column) for column, expr in expressions.items())
+        from_sql = '\nFROM (\n  SELECT\n    ' + inner + '\n  FROM ' + _ident('fact_' + model['fact_table']) + ' f'
+        from_sql += ''.join('\n  ' + join.lstrip() for join in joins)
         args = []
         if scope is not None:
-            from_sql += ' WHERE f.scope=?'
+            from_sql += '\n  WHERE f.scope=?'
             args.append(_json(scope))
-        from_sql += ') source'
+        from_sql += '\n) source'
         conditions = []
         for column, value in filters:
             conditions.append(_ident(column) + '=?')
@@ -765,11 +912,11 @@ class MartEngine:
         if period_start and period_end and (len(period_start) != len(period_end) or period_start > period_end):
             raise ValueError('Invalid period range')
         if conditions:
-            from_sql += ' WHERE ' + ' AND '.join(conditions)
+            from_sql += '\nWHERE ' + ' AND '.join(conditions)
         return from_sql, args
 
     @staticmethod
-    def _export_query(db, model, definition, scope):
+    def _export_query(db, model, definition, scope, *, order_groups=False):
         sql, args = MartEngine._build_filtered_source(
             db,
             model,
@@ -786,7 +933,10 @@ class MartEngine:
             if set(definition.columns) - set(definition.group_by) - measure_columns:
                 raise ValueError('Ungrouped dimension column')
             selected = [('CASE WHEN COUNT(' + _ident(c) + ')=COUNT(*) THEN SUM(' + _ident(c) + ') ELSE NULL END') if c in measure_columns else _ident(c) for c in definition.columns]
-            sql = 'SELECT ' + ','.join(selected) + sql + ' GROUP BY ' + ','.join(map(_ident, definition.group_by))
+            groups = ','.join(map(_ident, definition.group_by))
+            sql = 'SELECT\n  ' + ',\n  '.join(selected) + sql + '\nGROUP BY ' + groups
+            if order_groups:
+                sql += '\nORDER BY ' + groups
         else:
             # Long export also reads each requested cost measure.
             cols = list(definition.columns)
@@ -794,9 +944,11 @@ class MartEngine:
                 lookup = {m['name']: m['column'] for m in model['measures']}
                 cols += [lookup[n] for n in definition.cost_measures]
             sql = 'SELECT ' + ','.join(map(_ident, cols)) + sql
+        if order_groups:
+            return execute_visible(db, 'report', sql, args, subject=definition.name)
         return db.execute(sql, args)
 
-    def create_export(self, definition, scope=None):
+    def create_export(self, definition, scope=None, *, comparison_only=False):
         """Create an immutable local CSV candidate tied to model and revision."""
         import uuid
         if self.preflight is None:
@@ -818,6 +970,8 @@ class MartEngine:
                 for dim in model['dimensions']:
                     known.update(dim['key_columns'])
                     known.update(dim['attributes'])
+                _, user_expressions = self._user_field_joins(db, model)
+                known.update(user_expressions)
                 measures = {m['name']: m for m in model['measures']}
                 measure_columns = {m['column'] for m in model['measures']}
                 if not definition.columns or len(set(definition.columns)) != len(definition.columns) or not set(definition.columns) <= known | measure_columns:
@@ -850,6 +1004,8 @@ class MartEngine:
                                     writer.writerow([*record[:len(definition.columns)], name, value])
                                     count += 1
                 manifest = {'candidate': candidate, 'export_semantics_version': EXPORT_SEMANTICS_VERSION, 'workspace_id': self.workspace.validate()['id'], 'revision': revision, 'model_sha256': hashlib.sha256(_json(model).encode()).hexdigest(), 'definition': asdict(definition), 'scope': scope, 'sha256': _hash_file(path), 'rows': count}
+                if comparison_only:
+                    manifest['comparison_only'] = True
                 with (folder / 'manifest.json').open('x', encoding='utf-8') as output:
                     json.dump(manifest, output, ensure_ascii=False, sort_keys=True)
                 return manifest
@@ -870,6 +1026,8 @@ class MartEngine:
     @staticmethod
     def _validate_export_contract(db, manifest):
         from .model import model_from_dict, validate_column_roles
+        if manifest.get('comparison_only'):
+            raise ValueError('This result is available for comparison only, not publication')
         version = manifest.get('export_semantics_version')
         if type(version) is not int or version != EXPORT_SEMANTICS_VERSION:
             raise ValueError('Output semantics changed; recreate and approve the candidate')
@@ -1021,53 +1179,64 @@ class MartEngine:
 
     def backup(self, destination):
         """Checkpoint, close, copy and read-verify an independent backup."""
+        with self.workspace.lock():
+            return self._backup_locked(destination)
+
+    def _backup_locked(self, destination):
         if self.preflight is None:
             raise ValueError('Verified capacity preflight is required')
         destination = Path(destination).resolve()
-        with self.workspace.lock():
-            if destination.exists() and any(destination.iterdir()):
-                raise ValueError('Backup destination must be empty')
-            decision = self._capacity('backup', self.workspace.database.stat().st_size, destination=destination)
-            if not isinstance(decision, dict) or decision.get('allowed') is not True:
-                raise ValueError('Capacity preflight did not permit writing: ' + str(decision.get('reason', 'unknown') if isinstance(decision, dict) else 'unknown'))
-            db = self._connect(create=True)
-            try:
-                revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
-                db.execute('CHECKPOINT')
-            finally:
-                db.close()
-            decision = self._capacity('backup', self.workspace.database.stat().st_size, destination=destination)
-            if not isinstance(decision, dict) or decision.get('allowed') is not True:
-                raise ValueError('Capacity preflight after checkpoint did not permit writing: ' + str(decision.get('reason', 'unknown') if isinstance(decision, dict) else 'unknown'))
-            destination.mkdir(parents=True, exist_ok=True)
-            copy = destination / 'mart.duckdb'
-            with self.workspace.database.open('rb') as source, copy.open('xb') as target:
-                self._copy_checked(source, target, destination)
-                target.flush()
-                os.fsync(target.fileno())
-            digest = _hash_file(copy)
-            import duckdb
-            check = duckdb.connect(str(copy), read_only=True)
-            try:
-                self._configure_resources(check)
-                identity = check.execute("SELECT value FROM mart_meta WHERE key='workspace_id'").fetchone()[0]
-                copied_revision = int(check.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
-                from .model import model_from_dict
-                saved_model = check.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
-                if saved_model:
-                    backup_model = model_from_dict(json.loads(saved_model[0]))
-                    scopes = check.execute('SELECT scope,controls FROM mart_scopes').fetchall()
-                    for saved_scope, expected in scopes:
-                        if self._scope_controls(check, backup_model, saved_scope) != json.loads(expected):
-                            raise ValueError('Backup reconciliation failed')
-            finally:
-                check.close()
-            if copied_revision != revision or identity != self.workspace.validate()['id']:
-                raise ValueError('Backup verification failed')
-            manifest = {'revision': revision, 'sha256': digest, 'workspace_id': identity, 'later_data': 'requires review', 'retained_inputs': 'not included; preserve workspace inputs separately'}
-            with (destination / 'manifest.json').open('x', encoding='utf-8') as out:
-                json.dump(manifest, out, sort_keys=True)
-            return manifest
+        if destination.exists() and any(destination.iterdir()):
+            raise ValueError('Backup destination must be empty')
+        decision = self._capacity('backup', self.workspace.database.stat().st_size, destination=destination)
+        if not isinstance(decision, dict) or decision.get('allowed') is not True:
+            raise ValueError('Capacity preflight did not permit writing: ' + str(decision.get('reason', 'unknown') if isinstance(decision, dict) else 'unknown'))
+        db = self._connect(create=True)
+        try:
+            revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
+            db.execute('CHECKPOINT')
+        finally:
+            db.close()
+        decision = self._capacity('backup', self.workspace.database.stat().st_size, destination=destination)
+        if not isinstance(decision, dict) or decision.get('allowed') is not True:
+            raise ValueError('Capacity preflight after checkpoint did not permit writing: ' + str(decision.get('reason', 'unknown') if isinstance(decision, dict) else 'unknown'))
+        destination.mkdir(parents=True, exist_ok=True)
+        copy = destination / 'mart.duckdb'
+        with self.workspace.database.open('rb') as source, copy.open('xb') as target:
+            self._copy_checked(source, target, destination)
+            target.flush()
+            os.fsync(target.fileno())
+        digest = _hash_file(copy)
+        import duckdb
+        check = duckdb.connect(str(copy), read_only=True)
+        try:
+            self._configure_resources(check)
+            identity = check.execute("SELECT value FROM mart_meta WHERE key='workspace_id'").fetchone()[0]
+            copied_revision = int(check.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
+            from .model import model_from_dict
+            saved_model = check.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
+            if saved_model:
+                backup_model = model_from_dict(json.loads(saved_model[0]))
+                scopes = check.execute('SELECT scope,controls FROM mart_scopes').fetchall()
+                for saved_scope, expected in scopes:
+                    if self._scope_controls(check, backup_model, saved_scope) != json.loads(expected):
+                        raise ValueError('Backup reconciliation failed')
+        finally:
+            check.close()
+        if copied_revision != revision or identity != self.workspace.validate()['id']:
+            raise ValueError('Backup verification failed')
+        manifest = {'revision': revision, 'sha256': digest, 'workspace_id': identity, 'later_data': 'requires review', 'retained_inputs': 'not included; preserve workspace inputs separately'}
+        catalog = self.workspace.root / self.workspace.REPORT_CATALOG
+        if catalog.is_file() and catalog.resolve() == catalog:
+            target = destination / catalog.name
+            with catalog.open('rb') as inp, target.open('xb') as out:
+                self._copy_checked(inp, out, destination)
+            if _hash_file(target) != _hash_file(catalog):
+                raise ValueError('Report catalog backup failed verification')
+            manifest['sidecars'] = {catalog.name: _hash_file(target)}
+        with (destination / 'manifest.json').open('x', encoding='utf-8') as out:
+            json.dump(manifest, out, sort_keys=True)
+        return manifest
 
     @classmethod
     def restore_backup(cls, backup, destination, preflight=None):
@@ -1080,11 +1249,16 @@ class MartEngine:
         if _hash_file(source) != manifest['sha256']:
             raise ValueError('Backup hash mismatch')
         store = WorkspaceStore(destination)
+        catalog = backup / store.REPORT_CATALOG
+        catalog_digest = manifest.get('sidecars', {}).get(catalog.name)
+        if catalog_digest is not None and (catalog.resolve() != catalog or _hash_file(catalog) != catalog_digest):
+            raise ValueError('Report catalog backup hash mismatch')
         if preflight is None:
             raise ValueError('Verified capacity preflight is required')
-        decision = (preflight('restore', store, source.stat().st_size, destination=store.root)
+        size = source.stat().st_size + (catalog.stat().st_size if catalog_digest is not None else 0)
+        decision = (preflight('restore', store, size, destination=store.root)
                     if getattr(preflight, 'accepts_context', False)
-                    else preflight('restore', store, source.stat().st_size))
+                    else preflight('restore', store, size))
         if not isinstance(decision, dict) or decision.get('allowed') is not True:
             raise ValueError('Capacity preflight did not permit writing')
         store.create()
@@ -1107,6 +1281,12 @@ class MartEngine:
                 db.execute('CHECKPOINT')
             finally:
                 db.close()
+            if catalog_digest is not None:
+                target = store.root / catalog.name
+                with catalog.open('rb') as inp, target.open('xb') as out:
+                    cls(store, preflight)._copy_checked(inp, out, store.root)
+                if _hash_file(target) != catalog_digest:
+                    raise ValueError('Restored report catalog hash mismatch')
         engine = cls(store, preflight=preflight)
         verified = engine.reconcile()
         if not verified['matches']:
@@ -1416,7 +1596,7 @@ class MartEngine:
             'unmapped_columns': [],
         }
 
-    def create_recipe_export(self, recipe, scope=None):
+    def create_recipe_export(self, recipe, scope=None, *, comparison_only=False):
         """Execute a MartRecipe export (wide_raw, wide_rollup, or long_detail) with exact reconciliation."""
         import uuid
         from src.atomic_write import atomic_write_json
@@ -1440,8 +1620,9 @@ class MartEngine:
                 period_start=recipe.period_start,
                 period_end=recipe.period_end,
             )
-            manifest = self.create_export(definition, scope=scope)
-            with self.workspace.lock():
+            manifest = self.create_export(definition, scope=scope, comparison_only=comparison_only)
+            with self.workspace.lock(), localcontext() as context:
+                context.prec = 100  # Allow exact arithmetic across DECIMAL(38, ...) values with different scales.
                 db = self._connect()
                 try:
                     model = json.loads(db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()[0])
@@ -1459,7 +1640,8 @@ class MartEngine:
                 atomic_write_json(self.workspace.root / 'exports' / manifest['candidate'] / 'manifest.json', manifest)
             return manifest
 
-        with self.workspace.lock():
+        with self.workspace.lock(), localcontext() as context:
+            context.prec = 100
             db = self._connect()
             try:
                 saved_model = db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()
@@ -1474,6 +1656,8 @@ class MartEngine:
                 for dim in model['dimensions']:
                     known_dims.update(dim['key_columns'])
                     known_dims.update(dim['attributes'])
+                _, user_expressions = self._user_field_joins(db, model)
+                known_dims.update(user_expressions)
                 measure_columns = {m['column'] for m in model['measures']}
 
                 if recipe.group_by:
@@ -1485,8 +1669,9 @@ class MartEngine:
                 else:
                     default_group = [model['period_column']]
                     for dim in model['dimensions']:
-                        if dim['key_columns'] and dim['key_columns'][0] not in default_group:
-                            default_group.append(dim['key_columns'][0])
+                        for key in dim['key_columns']:
+                            if key not in default_group:
+                                default_group.append(key)
                     group_cols = tuple(default_group)
 
                 mappings = self._read_mappings_unlocked(db)
@@ -1688,15 +1873,13 @@ class MartEngine:
                                 row_count += 1
                 else:
                     # long_detail mode
+                    detail_headers = ('account_code', 'source_column', 'display_name', 'major_category',
+                                      'medium_category', 'minor_category', 'amount')
+                    if {c.casefold() for c in group_cols} & set(detail_headers):
+                        raise ValueError('Grouping field conflicts with a reserved cost detail header')
                     output_headers = [
                         *group_cols,
-                        'account_code',
-                        'source_column',
-                        'display_name',
-                        'major_category',
-                        'medium_category',
-                        'minor_category',
-                        'amount',
+                        *detail_headers,
                     ]
                     active_positions = [
                         (col_index_by_name[m['column']], entry) for m, entry in amount_pairs
@@ -1786,6 +1969,8 @@ class MartEngine:
                     'sha256': _hash_file(path),
                     'rows': row_count,
                 }
+                if comparison_only:
+                    manifest['comparison_only'] = True
                 atomic_write_json(folder / 'manifest.json', manifest)
                 return manifest
             finally:

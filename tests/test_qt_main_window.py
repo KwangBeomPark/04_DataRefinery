@@ -14,72 +14,56 @@ class TestQtMainWindow(unittest.TestCase):
     def setUpClass(cls):
         cls.app = create_or_get_app()
 
-    def test_main_window_creation_and_tabs(self):
+    def test_main_window_navigation(self):
         window = MainWindow()
-        self.assertEqual(window.tab_widget.count(), 4)
+        self.addCleanup(window.close)
+        self.assertEqual(window.pages.count(), 8)
         self.assertIn(__version__, window.windowTitle())
-        expected_widgets = [window.tab_dwh, window.tab_dataset, window.tab_aggregator, window.tab_tools]
-        self.assertEqual([window.tab_widget.widget(i) for i in range(4)], expected_widgets)
-        self.assertIs(window.tab_widget.currentWidget(), window.tab_dwh)
+        self.assertIs(window.pages.currentWidget(), window.new_database)
+        self.assertEqual(window.work_button.text(), "1. 새 DB 만들기")
+        self.assertEqual(len(window.work_actions), 6)
+        self.assertTrue(all(action.text().startswith(f'{i}. ') for i, action in enumerate(window.work_actions[:5], 1)))
+        self.assertNotIn("기존 DWH 작업공간", [action.text() for action in window.work_menu.actions()])
+        self.assertTrue(window.work_actions[3].isEnabled())
+        self.assertTrue(window.work_actions[4].isEnabled())
+        window.work_actions[1].trigger()
+        self.assertIs(window.pages.currentWidget(), window.monthly_load)
+        self.assertEqual(window.work_button.text(), "2. 월 자료 추가·정정")
+        window.work_actions[2].trigger()
+        self.assertIs(window.pages.currentWidget(), window.dimension_mapping)
+        self.assertEqual(window.work_button.text(), "3. 차원 매핑 관리")
+        window.work_actions[3].trigger()
+        self.assertIs(window.pages.currentWidget(), window.customer_report)
+        self.assertEqual(window.work_button.text(), "4. 보고서 뽑기")
 
         self.assertIs(window.tab_tools.tab_csv, window.tab_csv)
         self.assertIs(window.tab_tools.tab_promotion, window.tab_promotion)
         self.assertIs(window.tab_tools.tab_csv.job_runner, window.job_runner)
         self.assertIs(window.tab_tools.tab_promotion.job_runner, window.job_runner)
 
-        # Test language switching to English
-        window.apply_language("en")
-        self.assertEqual(window.language_code, "en")
-        self.assertEqual(
-            [window.tab_widget.tabText(i) for i in range(4)],
-            [
-                "1. P&L Mart Builder (DWH)",
-                "2. Team Share & Publish (Publisher)",
-                "3. Fast Pivot & Slicer (Slicer)",
-                "4. Data Cleaning Tools (Data Prep)",
-            ],
-        )
-        self.assertEqual(window.tab_tools.sub_tab_widget.tabText(0), "📄 CSV Structure Repair")
-        self.assertEqual(window.tab_tools.sub_tab_widget.tabText(1), "🏷️ Promotion Normalizer")
-
-        # Test language switching to Polish
-        window.apply_language("pl")
-        self.assertEqual(window.language_code, "pl")
-        self.assertEqual(
-            [window.tab_widget.tabText(i) for i in range(4)],
-            [
-                "1. Generator Hurtowni (DWH)",
-                "2. Publikacja Zespołowa (Publisher)",
-                "3. Szybka Tabela Przestawna (Slicer)",
-                "4. Narzędzia Naprawy Danych (Data Prep)",
-            ],
-        )
-        self.assertEqual(window.tab_tools.sub_tab_widget.tabText(0), "📄 Naprawa Struktury CSV")
-        self.assertEqual(window.tab_tools.sub_tab_widget.tabText(1), "🏷️ Normalizacja Promocji")
-
-        # Test language switching back to Korean
-        window.apply_language("ko")
-        self.assertEqual(window.language_code, "ko")
-        self.assertEqual(
-            [window.tab_widget.tabText(i) for i in range(4)],
-            [
-                "1. 🏛️ 손익 마트 생성 (DWH)",
-                "2. 🚀 팀 공유 및 배포 (Publisher)",
-                "3. 📊 초고속 피벗 집계 (Slicer)",
-                "4. 🛠️ 데이터 정제 도구 (Data Prep)",
-            ],
-        )
-        self.assertEqual(window.tab_tools.sub_tab_widget.tabText(0), "📄 깨진 CSV 구조 복구")
-        self.assertEqual(window.tab_tools.sub_tab_widget.tabText(1), "🏷️ 프로모션 행사 계약 분할")
-        self.assertEqual([window.tab_widget.widget(i) for i in range(4)], expected_widgets)
-        # Moving between tasks and changing language must retain task state and selection.
+        window.new_database.name.setText("pilot")
+        window.tools_actions[1].trigger()
+        self.assertIs(window.pages.currentWidget(), window.tab_aggregator)
         window.tab_aggregator.edit_output_name.setText("tv_summary.csv")
-        window.tab_widget.setCurrentWidget(window.tab_dataset)
+
+        window.work_actions[5].trigger()
         window.apply_language("en")
-        self.assertIs(window.tab_widget.currentWidget(), window.tab_dataset)
-        window.tab_widget.setCurrentWidget(window.tab_aggregator)
+        self.assertIs(window.pages.currentWidget(), window.tab_dataset)
+        self.assertEqual(window.work_button.text(), "Existing dataset publisher")
+        self.assertEqual(window.tools_actions[0].text(), "Repair CSV")
+        window.tools_actions[0].trigger()
+        self.assertIs(window.pages.currentWidget(), window.tab_tools)
+        self.assertIs(window.tab_tools.sub_tab_widget.currentWidget(), window.tab_csv)
+        window.tools_actions[2].trigger()
+        self.assertIs(window.tab_tools.sub_tab_widget.currentWidget(), window.tab_promotion)
+        window.apply_language("pl")
+        self.assertEqual(window.tools_button.text(), "Narzędzia")
+        self.assertEqual(window.work_actions[0].text(), "1. Utwórz bazę")
+        window.tools_actions[1].trigger()
         self.assertEqual(window.tab_aggregator.edit_output_name.text(), "tv_summary.csv")
-        window.close()
+        window.work_actions[0].trigger()
+        self.assertIs(window.pages.currentWidget(), window.new_database)
+        self.assertEqual(window.new_database.name.text(), "pilot")
 
     def test_cli_version_flag(self):
         import io
@@ -129,7 +113,8 @@ class TestQtMainWindow(unittest.TestCase):
             for tab_name, tab in (
                 ("csv", window.tab_csv),
                 ("promo", window.tab_promotion),
-                ("dwh", window.tab_dwh),
+                ("mapping", window.dimension_mapping),
+                ("monthly", window.monthly_load),
                 ("agg", window.tab_aggregator),
                 ("ds", window.tab_dataset),
             ):

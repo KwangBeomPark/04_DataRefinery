@@ -14,6 +14,7 @@ if _project_root not in sys.path:
 
 from src.background_jobs import BackgroundJobRunner, JobCallbacks
 from src.diagnostics import record_error
+from src.duckdb_runtime import duckdb_import_error, duckdb_unavailable_message
 from src.csv_processing import (
     CsvColumnOverflowError,
     CsvNoDataError,
@@ -33,7 +34,6 @@ from src.promotion_normalizer import (
     preview_daily_rows,
 )
 from src.aggregator_ui import AggregatorTabFrame
-from src.dataset_ui import DatasetPublisherTabFrame
 from src.file_reveal import open_containing_folder
 from src.update_checker import check_for_update, load_settings, save_settings
 from src.ui_components import PALETTE, UpdateMenu
@@ -344,7 +344,16 @@ class DataRefineryApp:
         self.csv_tab = ttk.Frame(self.notebook, style="App.TFrame", padding=(0, 6, 0, 0))
         self.promotion_tab = ttk.Frame(self.notebook, style="App.TFrame", padding=(0, 6, 0, 0))
         self.aggregator_tab = AggregatorTabFrame(self.notebook, self, padding=(0, 6, 0, 0))
-        self.publisher_tab = DatasetPublisherTabFrame(self.notebook, self, padding=(0, 6, 0, 0))
+        self._publisher_load_error = duckdb_import_error()
+        if self._publisher_load_error is None:
+            from src.dataset_ui import DatasetPublisherTabFrame
+
+            self.publisher_tab = DatasetPublisherTabFrame(self.notebook, self, padding=(0, 6, 0, 0))
+        else:
+            record_error("duckdb_startup", self._publisher_load_error)
+            self.publisher_tab = ttk.Frame(self.notebook, padding=18)
+            self._publisher_notice = ttk.Label(self.publisher_tab, wraplength=660, justify="left")
+            self._publisher_notice.pack(anchor="nw")
         self.notebook.add(self.aggregator_tab)
         self.notebook.add(self.publisher_tab)
         self.notebook.add(self.promotion_tab)
@@ -1114,6 +1123,9 @@ class DataRefineryApp:
             self.aggregator_tab_button.configure(text=opts[agg_idx])
             if hasattr(self, "publisher_tab_button"):
                 self.publisher_tab_button.configure(text=opts[3] if len(opts) > 3 else "Publisher")
+        if self._publisher_load_error is not None:
+            lang = _LANGUAGE_CODES.get(self.language.get(), "en")
+            self._publisher_notice.configure(text=duckdb_unavailable_message(self._publisher_load_error, lang))
         self.update_menu.set_texts(
             status="",
             check=text['check_updates'],
@@ -1400,9 +1412,6 @@ def _run_mart_cli(argv: list[str]) -> int:
     import argparse
     import json
 
-    from src.dwh.mart_config import DwhConfigError
-    from src.dwh.serving_loader import run_dwh_pipeline
-
     parser = argparse.ArgumentParser(
         prog="python -m src.data_refinery mart-run",
         description="Run the Star Schema & AI Mart DWH pipeline.",
@@ -1426,6 +1435,14 @@ def _run_mart_cli(argv: list[str]) -> int:
         parser.error("--input-dir and --demo are mutually exclusive; choose one.")
     if parsed.input_dir is None and not parsed.demo:
         parser.error("Either --input-dir <path> or --demo must be specified to prevent overwriting production workspaces.")
+
+    duckdb_error = duckdb_import_error()
+    if duckdb_error is not None:
+        print(duckdb_unavailable_message(duckdb_error, "en"), file=sys.stderr)
+        return 1
+
+    from src.dwh.mart_config import DwhConfigError
+    from src.dwh.serving_loader import run_dwh_pipeline
 
     try:
         result = run_dwh_pipeline(

@@ -11,25 +11,27 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMenu,
     QPushButton,
+    QStackedWidget,
     QStatusBar,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from src.background_jobs import BackgroundJobRunner, JobCallbacks
+from src.app_paths import dataset_storage_directory
+from src.diagnostics import record_error
+from src.duckdb_runtime import duckdb_import_error, duckdb_unavailable_message
 from src.i18n import _LANGUAGE_CODES, _UI_TEXT
 from src.qt.dialogs import info_dialog
 from src.qt.jobs import create_qt_job_runner
 from src.qt.tabs.aggregator.tab import AggregatorTab
 from src.qt.tabs.data_tools_tab import DataToolsTab
-from src.qt.tabs.dataset.tab import DatasetPublisherTab
-from src.qt.tabs.dwh_tab import DwhPipelineTab
 from src.qt.theme import PALETTE
 from src.update_checker import (
     ReleaseInfo,
@@ -41,16 +43,69 @@ from src.update_checker import (
 )
 from src.version import __version__
 
+_WORK_MENU = {
+    "ko": ("새 DB 만들기", "월 자료 추가·정정", "차원 매핑 관리", "보고서 뽑기", "팀에 공유",
+           "기존 DWH 작업공간", "기존 데이터셋 배포", "보조 도구", "CSV 구조 복구",
+           "일회성 피벗 집계", "프로모션 변환"),
+    "en": ("Create database", "Add or correct a month", "Manage dimension mappings", "Create reports", "Share with team",
+           "Existing DWH workspace", "Existing dataset publisher", "Tools", "Repair CSV", "One-off pivot", "Convert promotions"),
+    "pl": ("Utwórz bazę", "Dodaj lub popraw miesiąc", "Zarządzaj mapowaniem wymiarów", "Twórz raporty", "Udostępnij zespołowi",
+           "Dotychczasowa hurtownia", "Dotychczasowa publikacja danych", "Narzędzia", "Napraw CSV",
+           "Jednorazowa tabela przestawna", "Konwertuj promocje"),
+}
+_VISIBLE_WORK = (0, 1, 2, 3, 4, 6)
+_STRUCTURE_TITLE = {"ko": "DB 구조 보기", "en": "View database structure", "pl": "Struktura bazy"}
+
+
+class _DatabaseUnavailableTab(QWidget):
+    def __init__(self, error: Exception):
+        super().__init__()
+        self._error = error
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+        layout.addStretch()
+
+    def apply_language(self, language: str) -> None:
+        self.notice.setText(duckdb_unavailable_message(self._error, language))
+
 
 class MainWindow(QMainWindow):
     """Main desktop application window for Data Refinery."""
 
     def closeEvent(self, event):
-        # The worker owns the connection and may be at the commit boundary.
-        if self.tab_dwh.mart_workspace._busy:
+        if self.team_share.busy:
             event.ignore()
-            self.tab_dwh.mart_workspace.status.setText(self.tab_dwh.mart_workspace.t(68))
+            self._open_work(4, query=False)
             return
+        if self.new_database is not None:
+            if self.new_database.busy:
+                event.ignore()
+                self._open_work(0)
+                return
+            if self.database_view.busy:
+                event.ignore()
+                self.structure_dialog.show()
+                self.database_view._set_status('close_wait')
+                return
+            if self.dimension_mapping.busy:
+                event.ignore()
+                self._open_work(2, query=False)
+                self.dimension_mapping._set_status('wait')
+                return
+            if self.monthly_load.busy:
+                event.ignore()
+                self._open_work(1, query=False)
+                self.monthly_load._set_status('wait')
+                return
+            if self.customer_report.busy:
+                event.ignore()
+                self._open_work(3, query=False)
+                self.customer_report._set_status('wait')
+                return
+            self.new_database.discard_check()
         super().closeEvent(event)
 
     @staticmethod
@@ -81,8 +136,8 @@ class MainWindow(QMainWindow):
 
     def _init_window(self) -> None:
         self.setWindowTitle(f"Data Refinery v{__version__}")
-        self.resize(980, 880)
-        self.setMinimumSize(820, 720)
+        self.resize(1280, 720)
+        self.setMinimumSize(820, 650)
 
         icon_path = self._resource_path("icons/icon.ico")
         if os.path.exists(icon_path):
@@ -95,22 +150,24 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(16, 12, 16, 12)
         main_layout.setSpacing(10)
 
-        # 1. Top Bar: Title & Subtitle on Left, Language & Settings on Right
+        # Main work and tools share one row.
         top_bar = QWidget()
         top_layout = QHBoxLayout(top_bar)
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(12)
 
-        # Title & Subtitle
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
         self.lbl_app_title = QLabel("Data Refinery")
         self.lbl_app_title.setStyleSheet(f"font-size: 16px; font-weight: bold; color: {PALETTE['navy']};")
-        self.lbl_app_subtitle = QLabel("데이터 전처리 · 집계 · 배포 솔루션")
-        self.lbl_app_subtitle.setProperty("caption", "true")
-        title_box.addWidget(self.lbl_app_title)
-        title_box.addWidget(self.lbl_app_subtitle)
-        top_layout.addLayout(title_box, stretch=1)
+        top_layout.addWidget(self.lbl_app_title)
+        self.work_button = QPushButton()
+        self.work_menu = QMenu(self.work_button)
+        self.work_button.setMenu(self.work_menu)
+        top_layout.addWidget(self.work_button)
+        top_layout.addStretch(1)
+        self.tools_button = QPushButton()
+        self.tools_menu = QMenu(self.tools_button)
+        self.tools_button.setMenu(self.tools_menu)
+        top_layout.addWidget(self.tools_button)
 
         # Language Selector
         top_layout.addWidget(QLabel("🌐"))
@@ -154,14 +211,45 @@ class MainWindow(QMainWindow):
 
         main_layout.addWidget(top_bar)
 
-        # 2. Main Tab Widget
-        self.tab_widget = QTabWidget()
-        self.tab_widget.setDocumentMode(True)
+        self.pages = QStackedWidget()
+        duckdb_error = duckdb_import_error()
+        self.new_database = None
+        if duckdb_error is None:
+            from src.qt.tabs.dataset.tab import DatasetPublisherTab
+            from src.qt.widgets.customer_report_page import CustomerReportPage
+            from src.qt.widgets.database_view_page import DatabaseViewPage
+            from src.qt.widgets.dimension_mapping_page import DimensionMappingPage
+            from src.qt.widgets.monthly_load_page import MonthlyLoadPage
+            from src.qt.widgets.new_database_page import NewDatabasePage
+            from src.qt.widgets.team_share_page import TeamSharePage
 
-        # Instantiate 4 tabs in core lifecycle order:
-        # 1. Core DWH & Mart (Default Home) -> 2. Team Share & Publisher -> 3. Fast Pivot Slicer -> 4. Data Cleaning Tools
-        self.tab_dwh = DwhPipelineTab(language_code=self.language_code, job_runner=self.job_runner)
-        self.tab_dataset = DatasetPublisherTab(language_code=self.language_code, job_runner=self.job_runner)
+            self.tab_dataset = DatasetPublisherTab(language_code=self.language_code, job_runner=self.job_runner)
+            registry = dataset_storage_directory() / "mart_workspaces"
+            self.new_database = NewDatabasePage(self.language_code, self.job_runner, registry)
+            self.dimension_mapping = DimensionMappingPage(self.language_code, self.job_runner, registry)
+            self.monthly_load = MonthlyLoadPage(self.language_code, self.job_runner, registry)
+            self.customer_report = CustomerReportPage(self.language_code, self.job_runner, registry)
+            self.team_share = TeamSharePage(self.language_code, self.job_runner, registry)
+            self.database_view = DatabaseViewPage(self.language_code, self.job_runner, registry)
+            self.structure_dialog = QDialog(self)
+            self.structure_dialog.resize(1100, 630)
+            QVBoxLayout(self.structure_dialog).addWidget(self.database_view)
+            self.new_database.structure_requested.connect(self._show_db_structure)
+            self.dimension_mapping.structure_requested.connect(self._show_db_structure)
+            self.monthly_load.structure_requested.connect(self._show_db_structure)
+            self.monthly_load.mapping_requested.connect(self._show_dimension_mapping)
+            self.database_view.mapping_requested.connect(self._show_dimension_mapping)
+            self.dimension_mapping.mappings_changed.connect(self.monthly_load.invalidate_mapping_preview)
+            first_page = self.new_database
+        else:
+            record_error("duckdb_startup", duckdb_error)
+            self.tab_dataset = _DatabaseUnavailableTab(duckdb_error)
+            self.dimension_mapping = _DatabaseUnavailableTab(duckdb_error)
+            self.monthly_load = _DatabaseUnavailableTab(duckdb_error)
+            self.customer_report = _DatabaseUnavailableTab(duckdb_error)
+            self.team_share = _DatabaseUnavailableTab(duckdb_error)
+            first_page = _DatabaseUnavailableTab(duckdb_error)
+        self.first_page = first_page
         self.tab_aggregator = AggregatorTab(language_code=self.language_code, job_runner=self.job_runner)
         self.tab_tools = DataToolsTab(language_code=self.language_code, job_runner=self.job_runner)
 
@@ -169,13 +257,22 @@ class MainWindow(QMainWindow):
         self.tab_csv = self.tab_tools.tab_csv
         self.tab_promotion = self.tab_tools.tab_promotion
 
-        self.tab_widget.addTab(self.tab_dwh, "1. 🏛️ 손익 마트 생성 (DWH)")
-        self.tab_widget.addTab(self.tab_dataset, "2. 🚀 팀 공유 및 배포 (Publisher)")
-        self.tab_widget.addTab(self.tab_aggregator, "3. 📊 초고속 피벗 집계 (Slicer)")
-        self.tab_widget.addTab(self.tab_tools, "4. 🛠️ 데이터 정제 도구 (Data Prep)")
-        self.tab_widget.setCurrentIndex(0)
-
-        main_layout.addWidget(self.tab_widget, stretch=1)
+        for page in (first_page, self.monthly_load, self.dimension_mapping, self.customer_report, self.team_share,
+                     self.tab_dataset, self.tab_aggregator, self.tab_tools):
+            self.pages.addWidget(page)
+        self._active_work = 0
+        self.work_actions = [
+            self.work_menu.addAction("", lambda checked=False, index=index: self._open_work(index))
+            for index in range(5)
+        ]
+        self.work_menu.addSeparator()
+        for index in _VISIBLE_WORK[5:]:
+            self.work_actions.append(self.work_menu.addAction("", lambda checked=False, index=index: self._open_work(index)))
+        self.tools_actions = [
+            self.tools_menu.addAction("", lambda checked=False, index=index: self._open_work(index))
+            for index in (8, 9, 10)
+        ]
+        main_layout.addWidget(self.pages, stretch=1)
 
         # 3. Status Bar
         self.status_bar = QStatusBar()
@@ -184,6 +281,37 @@ class MainWindow(QMainWindow):
         self.status_bar.addWidget(self.lbl_status_msg, stretch=1)
         self.lbl_version = QLabel(f"v{__version__}")
         self.status_bar.addPermanentWidget(self.lbl_version)
+        self.status_bar.hide()
+
+    def _work_label(self, index):
+        label = _WORK_MENU.get(self.language_code, _WORK_MENU["en"])[index]
+        return f"{index + 1}. {label}" if index < 5 else label
+
+    def _show_db_structure(self, path, dimension=None):
+        self.structure_dialog.open()
+        self.database_view.open_existing(preferred=path, table='dim_' + dimension if dimension else None)
+
+    def _show_dimension_mapping(self, path, dimension):
+        if self.dimension_mapping.busy:
+            info_dialog(self, self._work_label(2), self.dimension_mapping.t('working'))
+            return
+        self.structure_dialog.close()
+        self._open_work(2, query=False)
+        self.dimension_mapping.open_existing(preferred=path, dimension=dimension)
+
+    def _open_work(self, index, *, query=True):
+        if index not in (0, 1, 2, 3, 4, 6, 8, 9, 10):
+            return
+        if index in (8, 10):
+            self.tab_tools.sub_tab_widget.setCurrentWidget(self.tab_csv if index == 8 else self.tab_promotion)
+        page = {0: self.first_page, 1: self.monthly_load, 2: self.dimension_mapping, 3: self.customer_report, 4: self.team_share, 6: self.tab_dataset,
+                8: self.tab_tools, 9: self.tab_aggregator, 10: self.tab_tools}[index]
+        self._active_work = index
+        self.pages.setCurrentWidget(page)
+        self.status_bar.setVisible(index not in (0, 1, 2, 3, 4))
+        if index in (1, 2, 3, 4) and query and self.new_database is not None:
+            page.open_existing()
+        self.work_button.setText(self._work_label(index))
 
     def _on_language_changed(self, index: int) -> None:
         display_name = self.combo_language.currentText()
@@ -195,7 +323,6 @@ class MainWindow(QMainWindow):
         t = _UI_TEXT.get(lang_code, _UI_TEXT["ko"])
 
         self.setWindowTitle(f"Data Refinery v{__version__}")
-        self.lbl_app_subtitle.setText(t.get("header_subtitle", "데이터 전처리 · 집계 · 배포 솔루션"))
         self.act_auto_update.setText(t.get("update_enabled", "새 버전 자동 확인"))
         self.act_check_update.setText(t.get("menu_check_update", "업데이트 확인..."))
         self.act_visit_repo.setText(t.get("menu_visit_repo", "GitHub 저장소 방문..."))
@@ -203,21 +330,22 @@ class MainWindow(QMainWindow):
         self.lbl_status_msg.setText(t.get("status_ready", "준비됨"))
         self._refresh_update_controls()
 
-        # task_options identifies features in logical order:
-        task_opts = t.get("task_options", ())
-        if len(task_opts) >= 4:
-            for tab, task_index in (
-                (self.tab_dwh, 0),
-                (self.tab_dataset, 1),
-                (self.tab_aggregator, 2),
-                (self.tab_tools, 3),
-            ):
-                idx = self.tab_widget.indexOf(tab)
-                if idx >= 0:
-                    self.tab_widget.setTabText(idx, task_opts[task_index])
+        labels = _WORK_MENU.get(lang_code, _WORK_MENU["en"])
+        self.work_button.setText(self._work_label(self._active_work))
+        self.tools_button.setText(labels[7])
+        for action, index in zip(self.work_actions, _VISIBLE_WORK):
+            action.setText(self._work_label(index))
+        for action, label in zip(self.tools_actions, labels[8:]):
+            action.setText(label)
 
-        # Propagate to all tabs
-        self.tab_dwh.apply_language(lang_code)
+        self.first_page.apply_language(lang_code)
+        self.monthly_load.apply_language(lang_code)
+        self.dimension_mapping.apply_language(lang_code)
+        self.customer_report.apply_language(lang_code)
+        self.team_share.apply_language(lang_code)
+        if self.new_database is not None:
+            self.database_view.apply_language(lang_code)
+            self.structure_dialog.setWindowTitle(_STRUCTURE_TITLE.get(lang_code, _STRUCTURE_TITLE["en"]))
         self.tab_dataset.apply_language(lang_code)
         self.tab_aggregator.apply_language(lang_code)
         self.tab_tools.apply_language(lang_code)

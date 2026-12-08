@@ -104,6 +104,9 @@ def build_default_recipes(model, mappings: Iterable = ()) -> list[MartRecipe]:
     """Build 3 practical preset recipes from a MartModel and optional account mappings."""
     if model is None:
         return []
+    from .profit_reports import suggest_report_role
+
+    mappings = tuple(mappings)
     if isinstance(model, dict):
         period_col = str(model["period_column"])
         dims = model.get("dimensions", ())
@@ -116,10 +119,10 @@ def build_default_recipes(model, mappings: Iterable = ()) -> list[MartRecipe]:
     dim_keys: list[str] = [period_col]
     for dim in dims:
         keys = dim["key_columns"] if isinstance(dim, dict) else dim.key_columns
-        if keys:
-            first_key = str(keys[0])
-            if first_key not in dim_keys:
-                dim_keys.append(first_key)
+        for key in keys:
+            key = str(key)
+            if key not in dim_keys:
+                dim_keys.append(key)
     default_group = tuple(dim_keys)
 
     non_monetary = tuple(
@@ -128,8 +131,21 @@ def build_default_recipes(model, mappings: Iterable = ()) -> list[MartRecipe]:
         if getattr(e, "measure_type", None) == "non_monetary"
     )[:1]
 
-    raw_measure_slice = tuple(measures[: min(10, len(measures))])
-    raw_cols = tuple(dict.fromkeys((*default_group, *raw_measure_slice)))
+    by_column = {entry.source_column: entry for entry in mappings}
+    roles = {
+        col: suggest_report_role(col, by_column[col].measure_type if col in by_column else "amount")
+        for col in measures
+    }
+    reported = tuple(col for col in measures if roles[col] in ("kpi", "quantity"))
+    raw_cols = tuple(dict.fromkeys((*default_group, *(reported or measures))))
+    costs = tuple(
+        col for col in measures
+        if roles[col] == "cost" or (
+            roles[col] == "unassigned" and col in by_column
+            and by_column[col].measure_type == "amount"
+            and by_column[col].major_category in ("매출원가", "판관비")
+        )
+    )
 
     recipes = [
         MartRecipe(
@@ -141,14 +157,16 @@ def build_default_recipes(model, mappings: Iterable = ()) -> list[MartRecipe]:
             exclude_zero=False,
             apply_sign=False,
         ),
-        MartRecipe(
+    ]
+    if costs:
+        recipes.append(MartRecipe(
             name="원가_상세_계정전개_Long",
             mode="long_detail",
             group_by=default_group,
+            measures=costs,
             exclude_zero=True,
             apply_sign=False,
-        ),
-    ]
+        ))
     if raw_cols:
         recipes.append(
             MartRecipe(

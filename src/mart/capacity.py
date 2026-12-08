@@ -252,11 +252,11 @@ class ResourcePreflight:
             raise ValueError('측정 범위는 차원 최대 16개, 지표 최대 512개, 원본 최대 512열입니다')
         return fields, model, not small
 
-    def _inspect(self, files, fields, model, complex_shape):
+    def _inspect(self, files, fields, model, selected_scope):
         import csv
 
         from .engine import _hash_file
-        rows = size = width = 0
+        rows = selected_rows = size = width = 0
         widths = None
         hashes = []
         members = [set() for _ in model['dimensions']]
@@ -274,6 +274,7 @@ class ResourcePreflight:
                 if any(len(name.encode('utf-8')) > cell_limit for name in header):
                     raise ValueError('원본 열 이름이 측정 범위를 초과합니다')
                 indexes = [[header.index(key) for key in d['key_columns']] for d in model['dimensions']]
+                scope_indexes = [(header.index(key), str(value)) for key, value in selected_scope.items()]
                 if widths is None:
                     widths = {name: 0 for name in header}
                 for row in reader:
@@ -288,6 +289,9 @@ class ResourcePreflight:
                         widths[name] = max(widths[name], length)
                     if rows > self.profile.rows or width > cell_limit:
                         raise ValueError(f'측정 범위 초과: 최대 {self.profile.rows:,}행, 셀 {cell_limit}바이트입니다. 논리 범위별로 나누거나 열 값을 줄여 주세요')
+                    if any(row[index] != value for index, value in scope_indexes):
+                        continue
+                    selected_rows += 1
                     for index, key in enumerate(indexes):
                         members[index].add(tuple(row[i] for i in key))
                         if len(members[index]) > 100_000:
@@ -296,7 +300,7 @@ class ResourcePreflight:
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or digest != _hash_file(p):
                 raise ValueError('검사 중 원본이 변경되었습니다')
             hashes.append(digest)
-        return rows, size, widths or {}, hashes, members
+        return rows, selected_rows, size, widths or {}, hashes, members
 
     def __call__(self, operation, store, size, **context):
         import csv
@@ -315,7 +319,10 @@ class ResourcePreflight:
             if operation == 'load':
                 fields, model, complex_shape = self._shape(context.get('model'))
                 memory = self._check_memory(complex_shape)
-                rows, observed, widths, hashes, members = self._inspect(context.get('files', ()), fields, model, complex_shape)
+                scope = (context.get('scope') or {}) if context.get('filter_scope') else {}
+                rows, selected_rows, observed, widths, hashes, members = self._inspect(
+                    context.get('files', ()), fields, model, scope
+                )
                 if not context.get('files') or observed != size:
                     raise ValueError('원본 크기를 확인할 수 없습니다')
                 if dbsize.value:
@@ -341,7 +348,7 @@ class ResourcePreflight:
                             if scopes >= 36 and not previous:
                                 raise ValueError('측정 범위인 36개 기간을 초과합니다')
                             row_limit = self.profile.rows
-                            if current - (previous[0] if previous else 0) + rows > row_limit:
+                            if current - (previous[0] if previous else 0) + selected_rows > row_limit:
                                 raise ValueError(f'누적 {row_limit:,}행을 초과합니다. 작업 공간을 나누어 주세요')
                             key_limit = 100_000
                             for index, dim in enumerate(model['dimensions']):

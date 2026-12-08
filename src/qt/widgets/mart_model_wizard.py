@@ -9,6 +9,8 @@ Provides a spacious 1200x820 dual-pane interface:
 from __future__ import annotations
 
 import csv
+from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -17,6 +19,7 @@ from PySide6.QtGui import QColor, QFont, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFrame,
     QGraphicsScene,
     QGraphicsView,
@@ -399,6 +402,7 @@ class MartModelWizardDialog(QDialog):
         self._init_window()
         self._init_ui()
         self._init_default_assignments()
+        self._guess_baseline = deepcopy(self.assignments)
         self._refresh_all_views()
 
     def _load_csv_data(self, encoding: Optional[str] = None, delimiter: Optional[str] = None) -> None:
@@ -694,6 +698,9 @@ class MartModelWizardDialog(QDialog):
         self.cmb_dim_key = QComboBox()
         self.cmb_dim_key.currentTextChanged.connect(self._on_dim_key_edited)
         key_row.addWidget(self.cmb_dim_key)
+        self.btn_edit_dim_keys = QPushButton({"ko": "복합키 선택", "en": "Select keys", "pl": "Wybierz klucze"}[self.language_code])
+        self.btn_edit_dim_keys.clicked.connect(self._edit_dimension_keys)
+        key_row.addWidget(self.btn_edit_dim_keys)
         dim_form.addLayout(key_row)
 
         from PySide6.QtWidgets import QCheckBox
@@ -1046,6 +1053,10 @@ class MartModelWizardDialog(QDialog):
             delimiter=self.detected_delimiter,
             encoding=self.detected_encoding,
         )
+        if self._preserve_manual_assignments(res):
+            self.lbl_guess_summary.setText(f"✔ {res.summary_text}")
+            self._refresh_all_views()
+            return
         self.assignments = res.assignments
         self.fact_table_name = res.fact_table
         self.period_column_name = res.period_column
@@ -1070,6 +1081,10 @@ class MartModelWizardDialog(QDialog):
             delimiter=self.detected_delimiter,
             encoding=self.detected_encoding,
         )
+        if self._preserve_manual_assignments(res):
+            self.lbl_guess_summary.setText(f"✔ {res.summary_text}")
+            self._refresh_all_views()
+            return
         self.assignments = res.assignments
         self.fact_table_name = res.fact_table
         self.period_column_name = res.period_column
@@ -1085,6 +1100,49 @@ class MartModelWizardDialog(QDialog):
         self.lbl_guess_summary.setText(f"✔ {res.summary_text}")
         fit_table_columns(self.data_table, lo=130, hi=340)
         self._refresh_all_views()
+
+    def _preserve_manual_assignments(self, result: ModelGuessResult) -> bool:
+        baseline = getattr(self, "_guess_baseline", None)
+        if baseline is None or (
+            self.initial_model is None and (
+                {a.column_name for a in baseline} != set(self.headers)
+                or (self.period_column_name not in self.headers and result.period_column)
+            )
+        ):
+            self._guess_baseline = deepcopy(result.assignments)
+            return False
+        if self.initial_model is not None:
+            # Keep original ordering as well as roles: model equality protects loaded databases.
+            result.summary_text = {
+                "ko": "저장된 열 배정을 유지했습니다.",
+                "en": "Kept the saved column assignments.",
+                "pl": "Zachowano zapisane przypisania kolumn.",
+            }[self.language_code]
+            return True
+        previous = {a.column_name: a for a in self.assignments}
+        original = {a.column_name: a for a in baseline}
+        # Existing models and manually changed columns are authoritative.
+        next_baseline = deepcopy(result.assignments)
+        for i, guessed in enumerate(result.assignments):
+            old = previous.get(guessed.column_name)
+            if old is not None and (old != original.get(guessed.column_name)
+                                    or old.role in (ROLE_PERIOD, ROLE_ROW_KEY)):
+                result.assignments[i] = deepcopy(old)
+            if guessed.role == ROLE_PERIOD and guessed.column_name != self.period_column_name and result.assignments[i] is guessed:
+                guessed.role = ROLE_UNASSIGNED
+        if self.period_column_name:
+            for assignment in result.assignments:
+                if assignment.column_name == self.period_column_name:
+                    assignment.role = ROLE_PERIOD
+                    assignment.dimension_name = ""
+        result.summary_text = {
+            "ko": "수동 배정과 기존 기간·행 키를 유지했습니다.",
+            "en": "Kept manual assignments, period and row keys.",
+            "pl": "Zachowano ręczne przypisania, okres i klucze wierszy.",
+        }[self.language_code]
+        self.assignments = result.assignments
+        self._guess_baseline = next_baseline
+        return True
 
     def _refresh_all_views(self) -> None:
         """Synchronize header badges, step tables, and schema diagram."""
@@ -1633,7 +1691,6 @@ class MartModelWizardDialog(QDialog):
         # Populate dimension attributes checkable list
         self.dim_attrs_checklist.blockSignals(True)
         self.dim_attrs_checklist.clear()
-        curr_key = key_cols[0] if key_cols else ""
         for col in self.headers:
             if col == self.period_column_name:
                 continue
@@ -1641,7 +1698,7 @@ class MartModelWizardDialog(QDialog):
             item.setData(Qt.ItemDataRole.UserRole, col)
             asgn = next((a for a in self.assignments if a.column_name == col), None)
 
-            if col == curr_key:
+            if col in key_cols:
                 item.setText(f"🔑 {col} [이 차원의 식별키]")
                 item.setForeground(QColor("#15803d"))
                 item.setBackground(QColor("#f0fdf4"))
@@ -1895,13 +1952,45 @@ class MartModelWizardDialog(QDialog):
         curr_keys = [a for a in self.assignments if a.dimension_name == dname and a.role == ROLE_DIM_KEY]
         if new_key in {k.column_name for k in curr_keys}:
             return
-        if curr_keys and curr_keys[0].column_name != new_key:
-            curr_keys[0].role = ROLE_DIM_ATTR
         for a in self.assignments:
-            if a.column_name == new_key:
+            if a.column_name == new_key and (not a.dimension_name or a.dimension_name == dname) and a.role in (ROLE_UNASSIGNED, ROLE_DIM_ATTR, ROLE_DIM_KEY):
+                for key in curr_keys:
+                    key.role = ROLE_DIM_ATTR
                 a.role = ROLE_DIM_KEY
                 a.dimension_name = dname
         self._update_header_badges()
+
+    def _edit_dimension_keys(self) -> None:
+        current = self.dim_list_widget.currentItem()
+        if not current:
+            return
+        name = current.text()
+        dialog = QDialog(self)
+        layout = QVBoxLayout(dialog)
+        choices = QListWidget(dialog)
+        for assignment in self.assignments:
+            if assignment.role not in (ROLE_UNASSIGNED, ROLE_DIM_KEY, ROLE_DIM_ATTR):
+                continue
+            if assignment.dimension_name and assignment.dimension_name != name:
+                continue
+            item = QListWidgetItem(assignment.column_name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if assignment.dimension_name == name and assignment.role == ROLE_DIM_KEY else Qt.CheckState.Unchecked)
+            choices.addItem(item)
+        layout.addWidget(choices)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = {choices.item(i).text() for i in range(choices.count()) if choices.item(i).checkState() == Qt.CheckState.Checked}
+        for assignment in self.assignments:
+            if assignment.column_name in selected:
+                assignment.role, assignment.dimension_name = ROLE_DIM_KEY, name
+            elif assignment.dimension_name == name and assignment.role == ROLE_DIM_KEY:
+                assignment.role = ROLE_DIM_ATTR
+        self._refresh_all_views()
 
     def _on_add_dimension(self) -> None:
         existing_names = {self.dim_list_widget.item(i).text() for i in range(self.dim_list_widget.count())}
@@ -1997,6 +2086,18 @@ class MartModelWizardDialog(QDialog):
                 row_key_columns=effective_row_keys,
                 duplicate_grain_policy=self.duplicate_grain_policy,
             )
+            if self.initial_model:
+                old_measures = {m.column: m for m in self.initial_model.measures}
+                old_dims = {d.name: d for d in self.initial_model.dimensions}
+                candidate_model = replace(
+                    candidate_model, name=self.initial_model.name, version=self.initial_model.version,
+                    measures=tuple(replace(m, name=old_measures[m.column].name,
+                        aggregation=old_measures[m.column].aggregation) if m.column in old_measures else m
+                        for m in candidate_model.measures),
+                    dimensions=tuple(replace(d, authority_column=old_dims[d.name].authority_column)
+                        if d.name in old_dims and old_dims[d.name].authority_column in self.headers
+                        else d for d in candidate_model.dimensions),
+                )
             from src.mart.engine import validate_mart_model
             validate_mart_model(candidate_model)
             self.final_model = candidate_model
