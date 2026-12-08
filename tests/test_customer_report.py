@@ -182,10 +182,12 @@ class CustomerReportTests(unittest.TestCase):
         destination.mkdir()
         old = destination / reports[0].filename
         old.write_bytes(b'old shared file')
+        os.utime(old, (946684800, 946684800))
         names = [entry['file'] for entry in entries]
         result = publish_shared(self.store, batch, names, destination)
         self.assertTrue(all(row[1] for row in result[3]), result)
         self.assertEqual(Path(result[3][0][2]).read_bytes(), b'old shared file')
+        self.assertGreater(old.stat().st_mtime, 946684800)
         self.assertEqual(share_destination(self.store), str(destination))
         for item in entries:
             self.assertEqual(sha256((destination / item['file']).read_bytes()).hexdigest(), item['sha256'])

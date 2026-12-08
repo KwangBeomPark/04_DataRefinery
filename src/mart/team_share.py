@@ -146,6 +146,7 @@ def _publish_file(source, expected, target, batch):
                     except PermissionError as error:
                         raise PermissionError('Cannot preserve the shared file group. Ask the folder owner to publish.') from error
                 shutil.copystat(target, temp)
+                os.utime(temp, None)
             archive = target.parent / '.DataRefinery-backups'
             if archive.resolve() != archive:
                 raise ValueError('Invalid backup folder.')
