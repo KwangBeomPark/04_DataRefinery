@@ -5,7 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QPushButton, QTableView, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QPushButton, QStackedLayout, QTableView, QVBoxLayout, QWidget,
 )
 
 from src.background_jobs import JobCallbacks
@@ -17,6 +17,7 @@ from src.mart.dimension_excel import (
 )
 from ..dialogs import confirm_dialog, info_dialog
 from .database_view_page import _GridModel
+from .empty_state import EmptyState, next_step_text
 from .sql_view import SqlView
 
 
@@ -31,6 +32,9 @@ _TEXT = {
     'retry_log': ('로그 다시 저장', 'Retry saving log', 'Ponów zapis dziennika'),
     'cancel': ('미리보기 닫기', 'Close preview', 'Zamknij podgląd'),
     'initial': ('새 DB를 만든 뒤 여기서 차원 매핑을 관리할 수 있습니다.', 'Create a database to manage its mappings here.', 'Utwórz bazę, aby zarządzać mapowaniem.'),
+    'missing_database': ('이 DB를 저장 목록에서 찾을 수 없습니다. 위에서 다른 DB를 고르세요.',
+                         'This database is no longer in the saved list. Choose another one above.',
+                         'Tej bazy nie ma już na liście. Wybierz inną powyżej.'),
     'help': ('Excel 오른쪽에 제품 그룹이나 거래선 분류 같은 관리 열을 추가하세요. 원래 키와 열은 유지하고, 수정본을 저장해 불러오세요.',
              'Add fields such as Product group on the right in Excel. Keep the source keys and columns, then save and import the workbook.',
              'Dodaj po prawej pola, np. grupę produktów. Zachowaj klucze i kolumny źródłowe, zapisz i wczytaj arkusz.'),
@@ -79,6 +83,7 @@ _TEXT = {
 class DimensionMappingPage(QWidget):
     structure_requested = Signal(object, str)
     mappings_changed = Signal(object)
+    start_requested = Signal()
 
     def __init__(self, language, runner, registry):
         super().__init__()
@@ -90,7 +95,13 @@ class DimensionMappingPage(QWidget):
         self._reload = False
         self._pending_log = None
 
-        outer = QVBoxLayout(self)
+        content = QWidget()
+        self.empty_state = EmptyState()
+        self.empty_state.action.connect(self.start_requested)
+        self.stack = QStackedLayout(self)
+        self.stack.addWidget(content)
+        self.stack.addWidget(self.empty_state)
+        outer = QVBoxLayout(content)
         outer.setContentsMargins(0, 0, 0, 0)
         selection = QHBoxLayout()
         outer.addLayout(selection)
@@ -150,6 +161,7 @@ class DimensionMappingPage(QWidget):
                             (self.export, 'export'), (self.load, 'import'), (self.only_unmapped, 'unmapped'),
                             (self.apply, 'apply'), (self.cancel, 'cancel'), (self.help, 'help')):
             widget.setText(self.t(key))
+        self.empty_state.set_content(self.t('initial'), next_step_text(language, 'start'))
         self._render()
 
     def open_existing(self, preferred=None, *, dimension=None):
@@ -163,6 +175,11 @@ class DimensionMappingPage(QWidget):
         try:
             workspaces = saved_workspaces(self.registry)
         except OSError as error:
+            if preferred is not None:
+                self.databases.blockSignals(True)
+                self.databases.setCurrentIndex(-1)
+                self.databases.blockSignals(False)
+                self._select_database()
             self._set_status('error', detail=str(error))
             return
         self.databases.blockSignals(True)
@@ -185,7 +202,7 @@ class DimensionMappingPage(QWidget):
         self.dimension.clear()
         self.dimension.blockSignals(False)
         if self.databases.currentData() is None:
-            self._set_status('initial')
+            self._set_status('missing_database' if self.databases.count() else 'initial')
             return
 
         def loaded(items):
@@ -349,6 +366,8 @@ class DimensionMappingPage(QWidget):
         self.status.setText(self.t(key).format(**values) if key else '')
         self.apply.setText(self.t('retry_log' if self._pending_log else 'apply'))
         self.cancel.setText(self.t('close_pending' if self._pending_log else 'cancel'))
+        # A failed folder read is not an empty list, so its message stays visible.
+        self.stack.setCurrentIndex(1 if self.databases.count() == 0 and key != 'error' else 0)
         can_switch = not self.busy and not self._pending_log
         self.databases.setEnabled(can_switch)
         self.dimension.setEnabled(can_switch and bool(self.dimensions))

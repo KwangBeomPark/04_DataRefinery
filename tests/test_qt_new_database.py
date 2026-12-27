@@ -18,7 +18,7 @@ from src.mart.model import model_from_dict
 from src.mart.storage import WorkspaceStore
 from src.qt.app import create_or_get_app
 from src.qt.jobs import create_qt_job_runner
-from src.qt.widgets.new_database_page import CLASSIFY, DIMENSIONS, FACT, GRAIN, NATURAL_KEYS, REVIEW, NewDatabasePage
+from src.qt.widgets.new_database_page import CLASSIFY, DIMENSIONS, FACT, GRAIN, NATURAL_KEYS, REVIEW, SOURCE, NewDatabasePage
 
 
 class NewDatabasePageTests(unittest.TestCase):
@@ -186,6 +186,14 @@ class NewDatabasePageTests(unittest.TestCase):
         page.structure_requested.connect(selected.append)
         page.open_structure.click()
         self.assertEqual(selected, [store.root])
+        reports, months = [], []
+        page.report_requested.connect(reports.append)
+        page.month_requested.connect(months.append)
+        self.assertEqual(page.next.text(), "이 자료로 보고서 보기")
+        page.next.click()
+        page.add_month.click()
+        self.assertEqual((reports, months), ([store.root], [store.root]))
+        self.assertIsNotNone(page.result)
         expected = page._model()
         saved = model_from_dict(json.loads((store.root / "model.json").read_text(encoding="utf-8")))
         self.assertEqual(expected, saved)
@@ -200,6 +208,57 @@ class NewDatabasePageTests(unittest.TestCase):
         self.assertEqual(len(engine.catalog()["scopes"]), 2)
         self.assertTrue(engine.reconcile()["matches"])
         self.assertEqual(engine.sample()["rows"][2]["model"], "0007")
+        with patch("src.qt.widgets.new_database_page.choose_file_dialog", return_value="") as choose:
+            page.again.click()
+        choose.assert_called_once()
+        self.assertEqual((page.step, page.result, page.sample), (SOURCE, None, None))
+        self.assertTrue(page.again.isHidden())
+
+    def test_draft_opened_after_a_full_check_never_publishes_the_checked_design(self):
+        self.build_model_in_ui()
+        page = self.page
+        page.name.setText("Draft B")
+        page.save.click()
+        page.name.setText("Checked A")
+        page.next.click()
+        page.next.click()
+        self.wait()
+        self.assertIsNotNone(page.pending, page.status.toolTip())
+        with patch("src.qt.widgets.new_database_page.confirm_dialog", return_value=True):
+            page.restore_draft()
+        self.wait()
+        self.assertEqual(page.name.text(), "Draft B")
+        self.assertIsNone(page.pending)
+        page.next.click()
+        self.wait()
+        self.assertEqual(page.step, REVIEW)
+        self.assertFalse((self.root / "Checked A").exists())
+        self.assertEqual(list(self.root.parent.glob(".mart-new-*")), [])
+
+    def test_unreadable_draft_after_a_full_check_keeps_the_design_and_its_error(self):
+        self.build_model_in_ui()
+        page = self.page
+        page.save.click()
+        page.next.click()
+        page.next.click()
+        self.wait()
+        self.assertIsNotNone(page.pending, page.status.toolTip())
+        self.source.unlink()
+        with patch("src.qt.widgets.new_database_page.confirm_dialog", return_value=True):
+            page.restore_draft()
+        self.wait()
+        self.assertEqual(page.step, FACT)
+        self.assertIsNone(page.pending)
+        self.assertEqual(len(page.measures), 3)
+        self.assertIn(self.source.name, page.status.toolTip())
+
+    def test_start_new_keeps_unfinished_work(self):
+        self.build_model_in_ui()
+        with patch("src.qt.widgets.new_database_page.choose_file_dialog") as choose:
+            self.page.start_new()
+        choose.assert_not_called()
+        self.assertEqual(self.page.step, FACT)
+        self.assertEqual(len(self.page.measures), 3)
 
     def test_unassigned_columns_and_stale_source_block_first_load(self):
         self.build_model_in_ui()

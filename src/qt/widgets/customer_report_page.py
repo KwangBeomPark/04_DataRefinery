@@ -3,11 +3,11 @@
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMenu, QPushButton, QTableView, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMenu, QPushButton, QStackedLayout, QTableView, QVBoxLayout, QWidget,
 )
 
 from src.background_jobs import JobCallbacks
@@ -23,6 +23,7 @@ from src.mart.team_share import prepare_share_batch
 
 from ..dialogs import info_dialog
 from .database_view_page import _GridModel
+from .empty_state import EmptyState, next_step_text
 from .report_excel_dialog import excel_text, review_excel_settings, workbook_error_text
 from .sql_view import SqlView
 
@@ -54,9 +55,9 @@ _TEXT = {
                   'Powiel i zapisz nową definicję, aby dotychczasowy plik zachował swoje ustawienia.'),
     'batch': ('여러 개 실행', 'Run multiple', 'Uruchom kilka'),
     'prepare': ('배포용 CSV 준비', 'Prepare CSVs for sharing', 'Przygotuj CSV do udostępnienia'),
-    'prepared': ('C 드라이브에 배포용 CSV {saved}개 준비 · 실패 {failed}개. 5번에서 이어서 배포하세요.',
-                 'Prepared {saved} CSVs locally · Failed {failed}. Open screen 5 to publish.',
-                 'Przygotowano lokalnie: {saved} · Błędy: {failed}. Opublikuj na ekranie 5.'),
+    'prepared': ('C 드라이브에 배포용 CSV {saved}개 준비 · 실패 {failed}개. ‘팀에 공유’에서 이어서 배포하세요.',
+                 'Prepared {saved} CSVs locally · Failed {failed}. Continue in Share with team to publish.',
+                 'Przygotowano lokalnie: {saved} · Błędy: {failed}. Opublikuj w „Udostępnij zespołowi”.'),
     'batch_help': ('체크한 데이터셋을 위에서부터 같은 기간으로 하나씩 저장합니다.',
                    'Save checked datasets from top to bottom for the same period.',
                    'Zapisz zaznaczone zestawy od góry do dołu dla tego samego okresu.'),
@@ -68,6 +69,13 @@ _TEXT = {
     'batch_failed': ('실패', 'Failed', 'Błąd'),
     'db': ('DB 선택', 'Database', 'Baza danych'),
     'refresh': ('새로고침', 'Refresh', 'Odśwież'),
+    'no_database': ('저장된 DB가 없습니다. CSV로 첫 DB를 만들면 여기서 보고서를 볼 수 있습니다.',
+                    'There is no saved database yet. Create one from a CSV to view reports here.',
+                    'Nie ma jeszcze zapisanej bazy. Utwórz ją z pliku CSV, aby zobaczyć tu raporty.'),
+    'missing_database': ('이 DB를 저장 목록에서 찾을 수 없습니다. 위에서 다른 DB를 고르세요.',
+                         'This database is no longer in the saved list. Choose another one above.',
+                         'Tej bazy nie ma już na liście. Wybierz inną powyżej.'),
+    'share': ('팀에 공유', 'Share with team', 'Udostępnij zespołowi'),
     'empty': ('데이터셋을 사용하려면 적재된 DB와 합산할 지표가 필요합니다.',
               'Datasets need loaded data and a measure with SUM aggregation.',
               'Zestawy wymagają wczytanych danych i miary z agregacją SUM.'),
@@ -116,6 +124,9 @@ _TEXT = {
 
 
 class CustomerReportPage(QWidget):
+    start_requested = Signal()
+    share_requested = Signal(object, str)
+
     def __init__(self, language, runner, registry):
         super().__init__()
         self.language, self.runner, self.registry = language, runner, registry
@@ -124,8 +135,17 @@ class CustomerReportPage(QWidget):
         self.result = None
         self._excel_review = None
         self._status = 'empty', {}
+        self._preview_next = False
+        self._prepared_batch = ''
+        self._loaded_files = None
 
-        layout = QVBoxLayout(self)
+        content = QWidget()
+        self.empty_state = EmptyState()
+        self.empty_state.action.connect(self.start_requested)
+        self.stack = QStackedLayout(self)
+        self.stack.addWidget(content)
+        self.stack.addWidget(self.empty_state)
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
         self.db_label, self.dataset_label = QLabel(), QLabel()
@@ -176,14 +196,16 @@ class CustomerReportPage(QWidget):
         layout.addWidget(self.table, 1)
 
         footer = QHBoxLayout()
-        self.check_button, self.save_button = QPushButton(), QPushButton()
+        self.check_button, self.save_button, self.share_button = QPushButton(), QPushButton(), QPushButton()
+        self.share_button.setProperty('primary', 'true')
         footer.addWidget(self.status, 1)
         footer.addWidget(self.check_button)
         footer.addWidget(self.save_button)
+        footer.addWidget(self.share_button)
         layout.addLayout(footer)
 
         self.databases.currentIndexChanged.connect(self._select_database)
-        self.refresh.clicked.connect(self.open_existing)
+        self.refresh.clicked.connect(lambda: self.open_existing(refresh=True))
         self.edit.clicked.connect(lambda: self._edit_dataset(duplicate=False))
         self.copy.clicked.connect(lambda: self._edit_dataset(duplicate=True))
         self.batch_button.clicked.connect(lambda: self._batch())
@@ -193,6 +215,7 @@ class CustomerReportPage(QWidget):
         self.preview_button.clicked.connect(self._preview)
         self.check_button.clicked.connect(self._show_checks)
         self.save_button.clicked.connect(self._save)
+        self.share_button.clicked.connect(lambda: self.share_requested.emit(self.databases.currentData(), self._prepared_batch))
         self.apply_language(language)
 
     def t(self, key):
@@ -208,32 +231,67 @@ class CustomerReportPage(QWidget):
                             (self.start_label, 'start'), (self.end_label, 'end'), (self.edit, 'edit'), (self.copy, 'copy'),
                             (self.preview_button, 'preview'), (self.batch_button, 'batch'),
                             (self.prepare_button, 'prepare'),
-                            (self.check_button, 'checks'), (self.save_button, 'save')):
+                            (self.check_button, 'checks'), (self.save_button, 'save'),
+                            (self.share_button, 'share')):
             widget.setText(self.t(key))
+        self.empty_state.set_content(self.t('no_database'), next_step_text(language, 'start'))
         for index in range(self.datasets.count()):
             self.datasets.setItemText(index, self._dataset_name(self.datasets.itemData(index)))
         self._render()
 
-    def open_existing(self):
+    @staticmethod
+    def _file_state(path):
+        """Cheap change check: any load, mapping or settings change rewrites one of these files."""
+        store = WorkspaceStore(path)
+        state = []
+        for file in (store.database, store.database.with_name(store.database.name + '.wal'), store.root / store.REPORT_CATALOG):
+            try:
+                details = file.stat()
+                state.append((details.st_mtime_ns, details.st_size))
+            except OSError:
+                state.append(None)
+        return state
+
+    def _own_settings_saved(self, up_to_date):
+        """Settings saved on this screen are already shown; any other change still reloads."""
+        if up_to_date:
+            self._loaded_files = [*self._loaded_files[:2], self._file_state(self.databases.currentData())[2]]
+
+    def open_existing(self, preferred=None, *, dataset=None, preview=False, refresh=False):
         if self.busy:
             return
-        selected = self.databases.currentData()
+        self._preview_next = False
+        current = self.databases.currentData()
+        selected = preferred or current
         try:
             workspaces = saved_workspaces(self.registry)
         except OSError as error:
+            if preferred is not None:
+                self.databases.blockSignals(True)
+                self.databases.setCurrentIndex(-1)
+                self.databases.blockSignals(False)
+                self._select_database()
             self._set_status('error')
             self.status.setToolTip(str(error))
             return
+        # Coming back from another screen keeps the finished work unless the database changed.
+        keep = (preferred is None and not refresh and current in workspaces and self.options is not None
+                and self._status[0] not in ('error', 'changed') and self._loaded_files == self._file_state(current))
         self.databases.blockSignals(True)
         self.databases.clear()
         for path in workspaces:
             self.databases.addItem(path.name, path)
         if selected in workspaces:
             self.databases.setCurrentIndex(workspaces.index(selected))
+        elif preferred is not None:
+            self.databases.setCurrentIndex(-1)
         self.databases.blockSignals(False)
-        self._select_database()
+        if keep:
+            self._render()
+            return
+        self._select_database(dataset=dataset, preview=preview)
 
-    def _select_database(self):
+    def _select_database(self, *, dataset=None, preview=False):
         self.sql_view.clear()
         previous = self.datasets.currentData()
         self.options = None
@@ -243,11 +301,14 @@ class CustomerReportPage(QWidget):
             combo.clear()
             combo.blockSignals(False)
         if self.databases.currentData() is None:
-            self._set_status('empty')
+            self._set_status('missing_database' if self.databases.count() else 'empty')
             return
+        # Taken before reading, so a change during the read causes a reload next time.
+        self._loaded_files = self._file_state(self.databases.currentData())
 
         def loaded(options):
             self.options = options
+            self._preview_next = preview
             for combo in (self.start, self.end):
                 combo.blockSignals(True)
             for month in options.periods:
@@ -256,7 +317,7 @@ class CustomerReportPage(QWidget):
             self.end.setCurrentIndex(len(options.periods) - 1)
             for combo in (self.start, self.end):
                 combo.blockSignals(False)
-            self._populate_datasets(previous.id if previous else None)
+            self._populate_datasets(dataset or (previous.id if previous else None))
             self._reset_preview()
 
         self._run(report_options, loaded, preflight=False)
@@ -387,6 +448,7 @@ class CustomerReportPage(QWidget):
         draft = MartRecipe(name.text().strip(), group_by=group_by, columns=group_by + metric_fields,
                            filters=((field, filter_value.text()),) if field is not None else ())
         previous = None if duplicate else selected
+        up_to_date = self._loaded_files == self._file_state(self.databases.currentData())
 
         def saved(dataset):
             items = self.options.datasets
@@ -394,6 +456,7 @@ class CustomerReportPage(QWidget):
             self.options = replace(self.options, datasets=items)
             self._populate_datasets(dataset.id)
             self.result = None
+            self._own_settings_saved(up_to_date)
             self._set_status('dataset_saved')
 
         self._run(lambda engine: save_dataset(engine, draft, previous), saved, preflight=False)
@@ -428,7 +491,7 @@ class CustomerReportPage(QWidget):
             self.sql_view.clear()
 
             def prepared(result):
-                _, entries = result
+                self._prepared_batch, entries = result
                 count = sum(bool(item['sha256']) for item in entries)
                 self._set_status('prepared', saved=count, failed=len(entries) - count)
                 if count != len(entries):
@@ -492,11 +555,13 @@ class CustomerReportPage(QWidget):
         if not review_excel_settings(self, self.language, review, self._dataset_name):
             return
         selected = self.datasets.currentData()
+        up_to_date = self._loaded_files == self._file_state(self.databases.currentData())
 
         def applied(options):
             self.options = options
             self._populate_datasets(selected.id if selected else None)
             self._reset_preview()
+            self._own_settings_saved(up_to_date)
             self._set_status('excel_applied')
 
         self._run(lambda engine: apply_settings(engine, path, review), applied, preflight=False, failure=self._excel_error)
@@ -589,6 +654,9 @@ class CustomerReportPage(QWidget):
         if self._excel_review is not None:
             pending, self._excel_review = self._excel_review, None
             self._review_settings(*pending)
+        preview, self._preview_next = self._preview_next, False
+        if preview:
+            self._preview()
 
     def _set_status(self, key, **values):
         self._status = key, values
@@ -601,6 +669,10 @@ class CustomerReportPage(QWidget):
             self.status.setText(excel_text(self.language, 'exported' if key == 'excel_exported' else 'saved'))
         else:
             self.status.setText(self.t(key).format(**values))
+        # A failed folder read is not an empty list, so its message stays visible.
+        self.stack.setCurrentIndex(1 if self.databases.count() == 0 and key != 'error' else 0)
+        self.share_button.setVisible(key == 'prepared' and values['saved'] > 0)
+        self.share_button.setEnabled(not self.busy)
         first, last = self.start.currentData(), self.end.currentData()
         ready = not self.busy and first is not None and last is not None
         self.databases.setEnabled(not self.busy)

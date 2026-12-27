@@ -51,6 +51,7 @@ from src.mart.model import Dimension, MartModel, Measure, model_from_dict
 from src.mart.new_database import prepare_new_database, sample_csv
 from src.qt.dialogs import choose_file_dialog, confirm_dialog
 
+from .empty_state import next_step_text
 from .sql_view import SqlView
 
 SOURCE, CLASSIFY, GRAIN, DIMENSIONS, NATURAL_KEYS, FACT, REVIEW = range(7)
@@ -408,6 +409,7 @@ _LABELS = {
     "cleanup_error": ("임시 파일 일부를 정리하지 못했습니다.", "Some temporary files could not be removed.", "Nie udało się usunąć części plików tymczasowych."),
     "load": ("첫 적재", "First load", "Pierwszy import"),
     "done": ("DB 생성 완료 · {scopes}개 범위 · 팩트 {rows}행", "Database created · {scopes} scopes · {rows} fact rows", "Baza utworzona · zakresy: {scopes} · wiersze faktów: {rows}"),
+    "add_month": ("다음 달 자료 추가", "Add the next month", "Dodaj kolejny miesiąc"),
     "again": ("다른 DB 만들기", "Create another database", "Utwórz kolejną bazę"),
     "totals": ("원본과 팩트 합계 비교", "Source and fact totals", "Sumy źródła i faktu"),
     "relations": ("실제 테이블과 관계", "Actual tables and relationships", "Tabele i relacje w bazie"),
@@ -500,6 +502,8 @@ class NewDatabasePage(QWidget):
 
     created = Signal()
     structure_requested = Signal(object)
+    report_requested = Signal(object)
+    month_requested = Signal(object)
 
     def __init__(self, language, runner, root, parent=None):
         super().__init__(parent)
@@ -539,6 +543,7 @@ class NewDatabasePage(QWidget):
         self._review_phase = "review_checking"
         self._show_duplicate_rows = False
         self._last_message = ""
+        self._saved_design = None
         self._build()
         self.apply_language(language)
 
@@ -747,6 +752,8 @@ class NewDatabasePage(QWidget):
         self.previous = self._button(self._back)
         self.save = self._button(self.save_draft)
         self.open_structure = self._button(lambda: self.structure_requested.emit(self._published_path))
+        self.again = self._button(self.start_new)
+        self.add_month = self._button(lambda: self.month_requested.emit(self._published_path))
         self.next = self._button(self._advance, primary=True)
         self.progress = QLabel()
         self.progress.setTextFormat(Qt.TextFormat.PlainText)
@@ -755,7 +762,8 @@ class NewDatabasePage(QWidget):
         layout.addWidget(self.progress)
         footer.addWidget(self.unassigned)
         footer.addWidget(self.status, 1)
-        footer.addWidget(self.open_structure)
+        for widget in (self.open_structure, self.again, self.add_month):
+            footer.addWidget(widget)
         for widget in (self.previous, self.save, self.next):
             footer.addWidget(widget)
         layout.addLayout(footer)
@@ -871,15 +879,14 @@ class NewDatabasePage(QWidget):
         self.previous.setEnabled(not self.busy)
         self.save.setVisible(self.result is None)
         self.save.setEnabled(not self.busy and self.sample is not None)
-        self.open_structure.setText(self.t("open_structure"))
-        self.open_structure.setVisible(self.result is not None)
-        self.open_structure.setEnabled(not self.busy)
+        for widget, key in ((self.open_structure, "open_structure"), (self.again, "again"), (self.add_month, "add_month")):
+            widget.setText(self.t(key))
+            widget.setVisible(self.result is not None)
+            widget.setEnabled(not self.busy)
         action = ("goto_classify", "goto_grain", "goto_dimensions", "goto_natural_keys", "goto_fact", "review", "verify")[self.step]
         if self.pending is not None:
             action = "load"
-        if self.result is not None:
-            action = "again"
-        self.next.setText(self.t(action))
+        self.next.setText(next_step_text(self.language, "report") if self.result is not None else self.t(action))
         self._refresh_navigation()
         self._refresh_precision_issue()
         self._refresh_review_issue()
@@ -967,6 +974,18 @@ class NewDatabasePage(QWidget):
     def _grain_columns(self):
         return tuple(dict.fromkeys(filter(None, (self.period_column, *self.row_keys))))
 
+    def start_new(self):
+        """Start from a CSV. Unfinished work stays as it is."""
+        if self.busy:
+            return
+        if self.result is not None:
+            self._message()
+            self._reset()
+            self._refresh_badges()
+            self._refresh()
+        if self.sample is None:
+            self._choose_source()
+
     def _choose_source(self):
         path = choose_file_dialog(self, self.t("source"), "CSV (*.csv)")
         if path:
@@ -998,6 +1017,8 @@ class NewDatabasePage(QWidget):
         return self.sample.columns if self.sample is not None else ()
 
     def _source_opened(self, path, sample, draft):
+        # A checked design left from other work must never be published as this one.
+        self.discard_check()
         self.sql_view.clear()
         name = self.name.text().strip()
         previous_default = self.path.stem.strip() if self.path else ""
@@ -1066,6 +1087,7 @@ class NewDatabasePage(QWidget):
             if draft["version"] < 3:
                 grouped = {column for dim in self.dimensions.values() for column in (*dim.key_columns, *dim.attributes)}
                 self.grain_only.update(set(self.row_keys).difference(grouped, {self.period_column}))
+        self._saved_design = self._design_state()
         self._show_source()
         self._refresh_target()
         messages = [self.t("draft_source_changed")] if check_keys_again else []
@@ -1917,10 +1939,27 @@ class NewDatabasePage(QWidget):
         except (OSError, ValueError, KeyError, TypeError) as error:
             self._message(error)
         else:
+            self._saved_design = self._design_state()
             self._message(self.t("saved"))
             self._refresh()
 
+    def _design_state(self):
+        return repr((str(self.path), self.name.text().strip(), self.period_column, self.row_keys, sorted(self.dimensions.items()),
+                     sorted(self.measures.items()), sorted(self.purposes.items()), sorted(self.subtotals),
+                     sorted(self.excluded), sorted(self.grain_only), sorted(self.confirmed_keys)))
+
+    def has_unsaved_design(self):
+        """Opening a CSV alone is not work to lose; choices made after that are."""
+        if self.sample is None or self.result is not None:
+            return False
+        # Ticked columns that were not confirmed yet are choices too.
+        return (self._design_state() != self._saved_design
+                or self.step == GRAIN and self._checked_grain != set(self._grain_columns())
+                or self.step == NATURAL_KEYS and bool(self._changed_natural_keys()))
+
     def restore_draft(self):
+        if self.busy:
+            return
         try:
             data = json.loads(self.draft_path.read_text(encoding="utf-8"))
             model = model_from_dict(data["model"])
@@ -1959,6 +1998,12 @@ class NewDatabasePage(QWidget):
             self._message(error)
             return
         if self.sample is None or confirm_dialog(self, self.t("restore"), self.t("restore_confirm")):
+            if self.result is not None:
+                self._reset()
+                self._refresh()
+            elif self.step == REVIEW:
+                # Leave the review so that a failed read is not reported as a failed first load.
+                self._return_to_step(FACT)
             self.open_source(path, data)
 
     def _stage_requirements(self):
@@ -2071,10 +2116,11 @@ class NewDatabasePage(QWidget):
         self._refresh_navigation()
         if not self.next.isEnabled():
             return
-        self._message()
         if self.result is not None:
-            self._reset()
-        elif self.pending is not None:
+            self.report_requested.emit(self._published_path)
+            return
+        self._message()
+        if self.pending is not None:
             pending = self.pending
             self._run(lambda _report: pending.publish(), self._published)
         elif self.step == REVIEW:

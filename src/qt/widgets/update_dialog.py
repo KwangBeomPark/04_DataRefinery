@@ -334,6 +334,14 @@ class UpdateDialog(QDialog):
                 error_dialog(self, t.get("update_dlg_title", "Data Refinery 업데이트"), str(exc))
                 return
 
+        window = self.parent()
+        closes_window = hasattr(window, "confirm_close")
+        # Ask before the installer starts; refusing afterwards would leave it waiting for this app.
+        if closes_window and not window.confirm_close():
+            # This dialog is modal, so it must go before the user can save or wait on the main screen.
+            self.reject()
+            return
+
         if not self.chk_auto_install.isChecked() and not confirm_dialog(
             self,
             t.get("update_install_prompt_title", "설치 프로그램 실행"),
@@ -342,12 +350,16 @@ class UpdateDialog(QDialog):
             return
 
         try:
+            if closes_window:
+                window._close_confirmed = True
             # Spawn verified silent installer that closes open runtime and relaunches new version
             subprocess.Popen([str(path), *INSTALLER_UPGRADE_ARGS], shell=False)
             # Unblock and close modal dialog loop, allowing clean exit
             self.accept()
             QApplication.instance().quit()
         except Exception as exc:
+            if closes_window:
+                window._close_confirmed = False
             error_dialog(self, t.get("update_dlg_title", "Data Refinery 업데이트"), str(exc))
 
     def _on_open_folder(self) -> None:

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QPushButton, QTableView, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QPushButton, QStackedLayout, QTableView, QVBoxLayout, QWidget
 
 from src.background_jobs import JobCallbacks
 from src.mart import MartEngine, WorkspaceStore
@@ -12,6 +12,7 @@ from src.mart.database_view import saved_workspaces
 from src.mart.monthly_load import append_month, preview_month, retry_month_log
 from src.qt.dialogs import confirm_dialog
 from .database_view_page import _GridModel
+from .empty_state import EmptyState, next_step_text
 from .sql_view import SqlView
 
 
@@ -22,7 +23,12 @@ _TEXT = {
     'help': ('DB와 한 달치 CSV를 선택하세요. 저장된 열·키 설정으로 검사합니다.',
              'Select a database and a CSV for one month. The saved columns and keys are reused.',
              'Wybierz bazę i CSV za jeden miesiąc. Użyjemy zapisanych kolumn i kluczy.'),
-    'empty': ('먼저 새 DB를 만드세요.', 'Create a database first.', 'Najpierw utwórz bazę.'),
+    'empty': ('저장된 DB가 없습니다. CSV로 첫 DB를 만들면 여기서 다음 달 자료를 추가할 수 있습니다.',
+              'There is no saved database yet. Create one from a CSV, then add later months here.',
+              'Nie ma jeszcze zapisanej bazy. Utwórz ją z pliku CSV, a kolejne miesiące dodasz tutaj.'),
+    'missing_database': ('이 DB를 저장 목록에서 찾을 수 없습니다. 위에서 다른 DB를 고르세요.',
+                         'This database is no longer in the saved list. Choose another one above.',
+                         'Tej bazy nie ma już na liście. Wybierz inną powyżej.'),
     'reading': ('CSV를 검사하고 있습니다…', 'Checking CSV…', 'Sprawdzanie CSV…'),
     'writing': ('기존 DB를 백업하고 새 월을 적재하고 있습니다…', 'Backing up the database and loading the new month…', 'Tworzenie kopii i import nowego miesiąca…'),
     'wait': ('작업이 끝나면 창을 닫을 수 있습니다.', 'You can close the window when the operation finishes.', 'Zamknij okno po zakończeniu zadania.'),
@@ -63,6 +69,8 @@ _TEXT = {
 class MonthlyLoadPage(QWidget):
     structure_requested = Signal(object)
     mapping_requested = Signal(object, str)
+    start_requested = Signal()
+    report_requested = Signal(object)
 
     def __init__(self, language, runner, registry):
         super().__init__()
@@ -70,8 +78,15 @@ class MonthlyLoadPage(QWidget):
         self.busy = False
         self.preview = self.result = None
         self.pending_logs = {}
+        self._list_error = None
         self._status = ('', {})
-        layout = QVBoxLayout(self)
+        content = QWidget()
+        self.empty_state = EmptyState()
+        self.empty_state.action.connect(self.start_requested)
+        self.stack = QStackedLayout(self)
+        self.stack.addWidget(content)
+        self.stack.addWidget(self.empty_state)
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
         self.db_label, self.databases = QLabel(), QComboBox()
@@ -111,10 +126,12 @@ class MonthlyLoadPage(QWidget):
         self.table.horizontalHeader().setDefaultSectionSize(180)
         layout.addWidget(self.table, 1)
         footer = QHBoxLayout()
-        self.apply, self.retry = QPushButton(), QPushButton()
+        self.apply, self.retry, self.report = QPushButton(), QPushButton(), QPushButton()
+        self.report.setProperty('primary', 'true')
         footer.addWidget(self.status, 1)
         footer.addWidget(self.retry)
         footer.addWidget(self.apply)
+        footer.addWidget(self.report)
         layout.addLayout(footer)
         self.databases.currentIndexChanged.connect(self._select_database)
         self.structure.clicked.connect(lambda: self.structure_requested.emit(self.databases.currentData()))
@@ -122,6 +139,7 @@ class MonthlyLoadPage(QWidget):
         self.apply.clicked.connect(self._apply)
         self.retry.clicked.connect(self._retry_log)
         self.mapping_button.clicked.connect(self._open_mapping)
+        self.report.clicked.connect(lambda: self.report_requested.emit(self.databases.currentData()))
         self.apply_language(language)
 
     def t(self, key):
@@ -134,32 +152,48 @@ class MonthlyLoadPage(QWidget):
                             (self.file_button, 'pick'), (self.apply, 'apply'), (self.retry, 'retry'),
                             (self.mapping_button, 'map_missing')):
             widget.setText(self.t(key))
+        self.report.setText(next_step_text(language, 'report'))
+        self.empty_state.set_content(self.t('empty'), next_step_text(language, 'start'))
         self._render()
 
-    def open_existing(self):
+    def open_existing(self, preferred=None):
         if self.busy:
             return
-        selected = self.databases.currentData()
+        previous = self.databases.currentData()
+        selected = preferred or previous
         try:
             workspaces = saved_workspaces(self.registry)
         except OSError as error:
+            if preferred is not None:
+                self.databases.blockSignals(True)
+                self.databases.setCurrentIndex(-1)
+                self.databases.blockSignals(False)
+                self._select_database()
             self._set_status('error', detail=str(error))
+            self._list_error = self._status
             return
         self.databases.blockSignals(True)
         self.databases.clear()
         for path in workspaces:
             self.databases.addItem(path.name, path)
-        self.databases.setCurrentIndex(workspaces.index(selected) if selected in workspaces else (0 if workspaces else -1))
+        self.databases.setCurrentIndex(workspaces.index(selected) if selected in workspaces else (0 if workspaces and preferred is None else -1))
         self.databases.blockSignals(False)
-        if selected != self.databases.currentData() or selected is None:
+        # Only the message about the list itself is out of date once the list can be read.
+        recovered, self._list_error = self._status is self._list_error, None
+        if previous != self.databases.currentData() or previous is None:
             self._select_database()
+        elif recovered:
+            self._set_status('')
 
     def _select_database(self):
         self.sql_view.clear()
         self.preview = self.result = None
         self.file_label.clear()
         self.file_label.setToolTip('')
-        self._set_status('' if self.databases.currentData() is not None else 'empty')
+        if self.databases.currentData() is not None:
+            self._set_status('')
+        else:
+            self._set_status('missing_database' if self.databases.count() else 'empty')
 
     def invalidate_mapping_preview(self, path):
         if self.databases.currentData() != path or self.preview is None:
@@ -283,6 +317,10 @@ class MonthlyLoadPage(QWidget):
             ] if preview else [])
         key, values = self._status
         self.status.setText(self.t(key).format(**values) if key else '')
+        # A failed folder read is not an empty list, so its message stays visible.
+        self.stack.setCurrentIndex(1 if self.databases.count() == 0 and key != 'error' else 0)
+        self.report.setVisible(result is not None)
+        self.report.setEnabled(not self.busy)
         ready = not self.busy and self.databases.currentData() is not None
         missing = self._unmapped_dimensions()
         show_hint = bool(missing and (result is not None or preview['state'] in ('new', 'duplicate')))

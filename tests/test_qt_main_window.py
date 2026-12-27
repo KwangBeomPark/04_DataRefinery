@@ -17,8 +17,10 @@ class TestQtMainWindow(unittest.TestCase):
     def test_main_window_navigation(self):
         window = MainWindow()
         self.addCleanup(window.close)
-        self.assertEqual(window.pages.count(), 8)
+        self.assertEqual(window.pages.count(), 9)
         self.assertIn(__version__, window.windowTitle())
+        self.assertIs(window.pages.currentWidget(), window.start_page)
+        window.work_actions[0].trigger()
         self.assertIs(window.pages.currentWidget(), window.new_database)
         self.assertEqual(window.work_button.text(), "1. 새 DB 만들기")
         self.assertEqual(len(window.work_actions), 6)
@@ -28,7 +30,7 @@ class TestQtMainWindow(unittest.TestCase):
         self.assertTrue(window.work_actions[4].isEnabled())
         window.work_actions[1].trigger()
         self.assertIs(window.pages.currentWidget(), window.monthly_load)
-        self.assertEqual(window.work_button.text(), "2. 월 자료 추가·정정")
+        self.assertEqual(window.work_button.text(), "2. 월 자료 추가")
         window.work_actions[2].trigger()
         self.assertIs(window.pages.currentWidget(), window.dimension_mapping)
         self.assertEqual(window.work_button.text(), "3. 차원 매핑 관리")
@@ -111,6 +113,10 @@ class TestQtMainWindow(unittest.TestCase):
                     self.assertIsNone(hangul_re.search(action.text()), f"Preset action has Hangul in {lang}: {action.text()}")
 
             for tab_name, tab in (
+                ("start", window.start_page),
+                ("new", window.new_database),
+                ("report", window.customer_report),
+                ("share", window.team_share),
                 ("csv", window.tab_csv),
                 ("promo", window.tab_promotion),
                 ("mapping", window.dimension_mapping),

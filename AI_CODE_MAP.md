@@ -77,10 +77,12 @@ flowchart TD
 | `src/qt/ui_state.py` | "Explain, don't block" 마이크로 넛지 헬퍼·비활성 사유 바인딩 (`set_button_enabled_with_nudge`) | 툴팁과 활성화 상태 동기화, 비활성 시 사유와 해결 행동을 함께 노출 |
 | `src/sample_data.py` | 테스트 및 시연용 DWH 샘플 원천 데이터(마스터 2종, P&L, 재고, 가격) 합성 생성 | 실데이터 보존 가드 준수, 기본 경로는 `UserSetting` DWH 설정 경로 |
 | `src/qt/main_window.py` | 업무 메뉴·보조 도구·언어·시작 시 백그라운드 업데이트 확인 | 업무 엔진과 화면 책임 분리, 24시간 주기 확인·원클릭 업데이트 배지·자동 확인 토글 제공 |
+| `src/qt/widgets/start_page.py`, `src/qt/widgets/empty_state.py` | 앱 시작 화면(예제·내 CSV·기존 DB 이어서)과 DB 없는 화면의 `첫 CSV로 시작` 안내 | 화면 이동은 신호로 `main_window.py`에 맡긴다. 폴더 읽기 실패를 빈 목록으로 표시하지 않는다 |
+| `src/mart/practice.py`, `src/qt/widgets/practice_dialog.py` | 지어낸 자료로 만드는 연습용 DB와 예제 창 | 실제 DB 폴더를 쓰지 않는다. 창이 만든 임시 폴더만 작업이 끝난 뒤 삭제하고, 공유 기능은 숨긴다 |
 | `src/qt/widgets/new_database_page.py`, `src/mart/new_database.py` | 새 작업공간의 CSV 용도 분류, Unique팩트 행, 차원에 열 묶기, Natural Key 지정, 가로형 지표, 초안, 전체 검증 및 첫 적재 | 임시 DuckDB에서 전체 대사한 후 새 공간으로 이동. 기존 `MartModel`·`model.json`·DuckDB 메타데이터를 공유하므로 다음 적재와 호환 |
 | `src/qt/widgets/database_view_page.py`, `src/mart/database_view.py` | 첫 적재 완료 및 월 자료에서 여는 `DB 구조 보기`, 차원 매핑에서 선택한 차원의 전체 행을 여는 `차원 전체 데이터 보기` | 기존 작업공간을 읽기 전용으로 조회. 기간·키·지표 열 조건과 페이지, 기록된 행 수·지표 합계 및 미기록 범위 행 검사. 차원 조회에 빈 관리 분류가 있으면 해당 작업공간·차원 매핑으로 연결 |
 | `src/qt/widgets/dimension_mapping_page.py`, `src/mart/dimension_excel.py` | 번호가 붙은 `3. 차원 매핑 관리`의 Excel 내보내기·미리보기·백업 후 반영 | 작업공간 잠금 안에서 영향·리비전·파일 해시를 확인하고, DB 사본과 로그를 보존한 뒤 관리 열과 값을 반영 |
-| `src/qt/widgets/monthly_load_page.py`, `src/mart/monthly_load.py`, `src/mart/update_backup.py` | `2. 월 자료 추가·정정`의 신규 월 CSV 검사와 누적 적재 | 저장 모델 기준으로 한 달치 파일을 검사하고, 이미 적재한 월은 변경하지 않는다. 작업공간 잠금 안에서 백업 검증 후 적재하며 변경 전후 기록을 남긴다. 입력에 미분류가 있으면 백업 전에 확인하고 적재 후 해당 차원 매핑으로 연결 |
+| `src/qt/widgets/monthly_load_page.py`, `src/mart/monthly_load.py`, `src/mart/update_backup.py` | `2. 월 자료 추가`의 신규 월 CSV 검사와 누적 적재 | 저장 모델 기준으로 한 달치 파일을 검사하고, 이미 적재한 월은 변경하지 않는다. 작업공간 잠금 안에서 백업 검증 후 적재하며 변경 전후 기록을 남긴다. 입력에 미분류가 있으면 백업 전에 확인하고 적재 후 해당 차원 매핑으로 연결 |
 | `src/qt/widgets/customer_report_page.py`, `src/mart/customer_report.py` | `4. 보고서 뽑기`의 26열 템플릿, 차원·팩트 열과 선택 필터 편집, 저장한 데이터셋의 순차 실행 | 정의는 작업공간 `report_catalog.json`에서 관리. DuckDB를 읽기 전용으로 조회하고 검산 후 로컬 새 CSV에 저장. 백업에 카탈로그 포함 |
 | `src/qt/jobs.py`, `src/background_jobs.py` | Qt 타이머 연동·백그라운드 실행·콜백 | UI 갱신은 UI 스레드에서 수행 |
 | `src/qt/widgets/sql_view.py`, `src/mart/sql_activity.py` | 1~4번 화면의 주요 SQL 설명·보기·복사 | 호출 지점에서 선택한 문장만 현재 작업 범위에서 수집. 바인딩 값을 저장하지 않으며 예정 SQL은 실사용 템플릿에서 생성 |

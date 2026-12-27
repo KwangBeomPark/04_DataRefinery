@@ -28,7 +28,7 @@ from src.app_paths import dataset_storage_directory
 from src.diagnostics import record_error
 from src.duckdb_runtime import duckdb_import_error, duckdb_unavailable_message
 from src.i18n import _LANGUAGE_CODES, _UI_TEXT
-from src.qt.dialogs import info_dialog
+from src.qt.dialogs import confirm_dialog, info_dialog
 from src.qt.jobs import create_qt_job_runner
 from src.qt.tabs.aggregator.tab import AggregatorTab
 from src.qt.tabs.data_tools_tab import DataToolsTab
@@ -44,16 +44,33 @@ from src.update_checker import (
 from src.version import __version__
 
 _WORK_MENU = {
-    "ko": ("새 DB 만들기", "월 자료 추가·정정", "차원 매핑 관리", "보고서 뽑기", "팀에 공유",
+    "ko": ("새 DB 만들기", "월 자료 추가", "차원 매핑 관리", "보고서 뽑기", "팀에 공유",
            "기존 DWH 작업공간", "기존 데이터셋 배포", "보조 도구", "CSV 구조 복구",
            "일회성 피벗 집계", "프로모션 변환"),
-    "en": ("Create database", "Add or correct a month", "Manage dimension mappings", "Create reports", "Share with team",
+    "en": ("Create database", "Add a month", "Manage dimension mappings", "Create reports", "Share with team",
            "Existing DWH workspace", "Existing dataset publisher", "Tools", "Repair CSV", "One-off pivot", "Convert promotions"),
-    "pl": ("Utwórz bazę", "Dodaj lub popraw miesiąc", "Zarządzaj mapowaniem wymiarów", "Twórz raporty", "Udostępnij zespołowi",
+    "pl": ("Utwórz bazę", "Dodaj miesiąc", "Zarządzaj mapowaniem wymiarów", "Twórz raporty", "Udostępnij zespołowi",
            "Dotychczasowa hurtownia", "Dotychczasowa publikacja danych", "Narzędzia", "Napraw CSV",
            "Jednorazowa tabela przestawna", "Konwertuj promocje"),
 }
 _VISIBLE_WORK = (0, 1, 2, 3, 4, 6)
+_HOME = -1
+_HOME_LABEL = {"ko": "시작 화면", "en": "Start screen", "pl": "Ekran startowy"}
+_BUSY_NOTICE = {
+    "ko": "이 화면에서 진행 중인 작업이 끝난 뒤 다시 눌러 주세요.",
+    "en": "Try again when the running operation on this screen finishes.",
+    "pl": "Spróbuj ponownie po zakończeniu trwającego zadania na tym ekranie.",
+}
+_CLOSE_BUSY = {
+    "ko": ("작업 진행 중", "진행 중인 작업이 끝난 뒤 다시 시도해 주세요."),
+    "en": ("Operation running", "Try again when the running operation finishes."),
+    "pl": ("Trwa zadanie", "Spróbuj ponownie po zakończeniu trwającego zadania."),
+}
+_CLOSE_UNSAVED = {
+    "ko": ("저장하지 않은 설계", "새 DB 설계를 아직 저장하지 않았습니다. 지금 닫으면 사라집니다.\n\n저장하지 않고 닫을까요?"),
+    "en": ("Unsaved design", "The new database design is not saved. It will be lost if you close now.\n\nClose without saving?"),
+    "pl": ("Niezapisany projekt", "Projekt nowej bazy nie został zapisany i zniknie po zamknięciu.\n\nZamknąć bez zapisywania?"),
+}
 _STRUCTURE_TITLE = {"ko": "DB 구조 보기", "en": "View database structure", "pl": "Struktura bazy"}
 
 
@@ -76,11 +93,11 @@ class MainWindow(QMainWindow):
     """Main desktop application window for Data Refinery."""
 
     def closeEvent(self, event):
-        if self.team_share.busy:
-            event.ignore()
-            self._open_work(4, query=False)
-            return
         if self.new_database is not None:
+            if self.team_share.busy:
+                event.ignore()
+                self._open_work(4, query=False)
+                return
             if self.new_database.busy:
                 event.ignore()
                 self._open_work(0)
@@ -105,8 +122,30 @@ class MainWindow(QMainWindow):
                 self._open_work(3, query=False)
                 self.customer_report._set_status('wait')
                 return
+            if not self.confirm_close():
+                event.ignore()
+                return
             self.new_database.discard_check()
         super().closeEvent(event)
+
+    def confirm_close(self):
+        """Ask once before an unsaved design is lost. The updater asks before it starts the installer."""
+        if self.new_database is None:
+            return True
+        # closeEvent has already sent the user to a busy screen; this stops an update during a load.
+        if any(page.busy for page in (
+            self.new_database, self.database_view, self.monthly_load, self.dimension_mapping, self.customer_report, self.team_share,
+        )):
+            title, message = _CLOSE_BUSY.get(self.language_code, _CLOSE_BUSY["en"])
+            info_dialog(self, title, message)
+            return False
+        if self._close_confirmed or not self.new_database.has_unsaved_design():
+            return True
+        title, message = _CLOSE_UNSAVED.get(self.language_code, _CLOSE_UNSAVED["en"])
+        if confirm_dialog(self, title, message):
+            return True
+        self._open_work(0)
+        return False
 
     @staticmethod
     def _resource_path(relative_path: str) -> str:
@@ -118,6 +157,7 @@ class MainWindow(QMainWindow):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.language_code = "en"
+        self._close_confirmed = False
         self.job_runner: BackgroundJobRunner = create_qt_job_runner()
         self._update_settings = load_settings()
         self._available_release: ReleaseInfo | None = None
@@ -213,7 +253,7 @@ class MainWindow(QMainWindow):
 
         self.pages = QStackedWidget()
         duckdb_error = duckdb_import_error()
-        self.new_database = None
+        self.new_database = self.start_page = None
         if duckdb_error is None:
             from src.qt.tabs.dataset.tab import DatasetPublisherTab
             from src.qt.widgets.customer_report_page import CustomerReportPage
@@ -221,6 +261,7 @@ class MainWindow(QMainWindow):
             from src.qt.widgets.dimension_mapping_page import DimensionMappingPage
             from src.qt.widgets.monthly_load_page import MonthlyLoadPage
             from src.qt.widgets.new_database_page import NewDatabasePage
+            from src.qt.widgets.start_page import StartPage
             from src.qt.widgets.team_share_page import TeamSharePage
 
             self.tab_dataset = DatasetPublisherTab(language_code=self.language_code, job_runner=self.job_runner)
@@ -240,6 +281,17 @@ class MainWindow(QMainWindow):
             self.monthly_load.mapping_requested.connect(self._show_dimension_mapping)
             self.database_view.mapping_requested.connect(self._show_dimension_mapping)
             self.dimension_mapping.mappings_changed.connect(self.monthly_load.invalidate_mapping_preview)
+            self.start_page = StartPage(self.language_code, registry, self.new_database.draft_path)
+            self.start_page.example_requested.connect(self._show_example)
+            self.start_page.own_requested.connect(self._start_new_database)
+            self.start_page.draft_requested.connect(self._continue_draft)
+            for page in (self.monthly_load, self.dimension_mapping, self.customer_report, self.team_share):
+                page.start_requested.connect(self._start_new_database)
+            for page in (self.start_page, self.new_database, self.monthly_load, self.team_share):
+                page.report_requested.connect(self._show_report)
+            for page in (self.start_page, self.new_database):
+                page.month_requested.connect(self._show_monthly_load)
+            self.customer_report.share_requested.connect(self._show_team_share)
             first_page = self.new_database
         else:
             record_error("duckdb_startup", duckdb_error)
@@ -261,6 +313,10 @@ class MainWindow(QMainWindow):
                      self.tab_dataset, self.tab_aggregator, self.tab_tools):
             self.pages.addWidget(page)
         self._active_work = 0
+        if self.start_page is not None:
+            self.pages.addWidget(self.start_page)
+            self.home_action = self.work_menu.addAction("", lambda: self._open_work(_HOME))
+            self.work_menu.addSeparator()
         self.work_actions = [
             self.work_menu.addAction("", lambda checked=False, index=index: self._open_work(index))
             for index in range(5)
@@ -282,8 +338,12 @@ class MainWindow(QMainWindow):
         self.lbl_version = QLabel(f"v{__version__}")
         self.status_bar.addPermanentWidget(self.lbl_version)
         self.status_bar.hide()
+        if self.start_page is not None:
+            self._open_work(_HOME)
 
     def _work_label(self, index):
+        if index == _HOME:
+            return _HOME_LABEL.get(self.language_code, _HOME_LABEL["en"])
         label = _WORK_MENU.get(self.language_code, _WORK_MENU["en"])[index]
         return f"{index + 1}. {label}" if index < 5 else label
 
@@ -299,17 +359,52 @@ class MainWindow(QMainWindow):
         self._open_work(2, query=False)
         self.dimension_mapping.open_existing(preferred=path, dimension=dimension)
 
+    def _start_new_database(self):
+        self._open_work(0)
+        self.new_database.start_new()
+
+    def _continue_draft(self):
+        self._open_work(0)
+        self.new_database.restore_draft()
+
+    def _show_example(self):
+        from src.qt.widgets.practice_dialog import PracticeDialog
+
+        dialog = PracticeDialog(self.language_code, self)
+        wants_own = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        if wants_own:
+            self._start_new_database()
+
+    def _show_report(self, path):
+        self._open_for(3, self.customer_report, path, preview=True)
+
+    def _show_monthly_load(self, path):
+        self._open_for(1, self.monthly_load, path)
+
+    def _show_team_share(self, path, batch=""):
+        self._open_for(4, self.team_share, path, batch=batch)
+
+    def _open_for(self, index, page, path, **options):
+        # Stay here while busy: the page would show another database than the one asked for.
+        if page.busy:
+            notice = _BUSY_NOTICE.get(self.language_code, _BUSY_NOTICE["en"])
+            info_dialog(self, self._work_label(index), f"{notice}\n\n{page.status.text()}")
+            return
+        self._open_work(index, query=False)
+        page.open_existing(preferred=path, **options)
+
     def _open_work(self, index, *, query=True):
-        if index not in (0, 1, 2, 3, 4, 6, 8, 9, 10):
+        if index not in (_HOME, 0, 1, 2, 3, 4, 6, 8, 9, 10):
             return
         if index in (8, 10):
             self.tab_tools.sub_tab_widget.setCurrentWidget(self.tab_csv if index == 8 else self.tab_promotion)
-        page = {0: self.first_page, 1: self.monthly_load, 2: self.dimension_mapping, 3: self.customer_report, 4: self.team_share, 6: self.tab_dataset,
+        page = {_HOME: self.start_page, 0: self.first_page, 1: self.monthly_load, 2: self.dimension_mapping, 3: self.customer_report, 4: self.team_share, 6: self.tab_dataset,
                 8: self.tab_tools, 9: self.tab_aggregator, 10: self.tab_tools}[index]
         self._active_work = index
         self.pages.setCurrentWidget(page)
-        self.status_bar.setVisible(index not in (0, 1, 2, 3, 4))
-        if index in (1, 2, 3, 4) and query and self.new_database is not None:
+        self.status_bar.setVisible(index not in (_HOME, 0, 1, 2, 3, 4))
+        if index in (_HOME, 1, 2, 3, 4) and query and self.new_database is not None:
             page.open_existing()
         self.work_button.setText(self._work_label(index))
 
@@ -338,6 +433,9 @@ class MainWindow(QMainWindow):
         for action, label in zip(self.tools_actions, labels[8:]):
             action.setText(label)
 
+        if self.start_page is not None:
+            self.home_action.setText(self._work_label(_HOME))
+            self.start_page.apply_language(lang_code)
         self.first_page.apply_language(lang_code)
         self.monthly_load.apply_language(lang_code)
         self.dimension_mapping.apply_language(lang_code)

@@ -2,10 +2,11 @@
 
 from urllib.parse import quote
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
+    QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
+    QStackedLayout, QVBoxLayout, QWidget,
 )
 
 from src.background_jobs import JobCallbacks
@@ -13,6 +14,8 @@ from src.mart.database_view import saved_workspaces
 from src.mart.storage import WorkspaceStore
 from src.mart.team_share import publish_shared, share_batches, share_destination
 from src.qt.dialogs import confirm_dialog, info_dialog
+
+from .empty_state import EmptyState, next_step_text
 
 
 _TEXT = {
@@ -23,7 +26,15 @@ _TEXT = {
     'refresh': ('새로고침', 'Refresh', 'Odśwież'),
     'publish': ('선택 파일 배포', 'Publish selected files', 'Opublikuj zaznaczone pliki'),
     'mail': ('메일 초안 열기', 'Open email draft', 'Otwórz szkic e-maila'),
-    'empty': ('4번에서 배포용 CSV를 준비하면 여기에 표시됩니다.', 'Prepare CSVs in screen 4 to list them here.', 'Przygotuj pliki CSV na ekranie 4.'),
+    'no_database': ('저장된 DB가 없습니다. CSV로 첫 DB를 만들고 보고서를 준비하면 여기서 공유할 수 있습니다.',
+                    'There is no saved database yet. Create one from a CSV and prepare a report to share it here.',
+                    'Nie ma jeszcze zapisanej bazy. Utwórz ją z pliku CSV i przygotuj raport, aby go tu udostępnić.'),
+    'empty': ('보고서 화면에서 ‘배포용 CSV 준비’를 누르면 여기에 표시됩니다.',
+              'Select “Prepare CSVs for sharing” on the report screen to list them here.',
+              'Wybierz „Przygotuj CSV do udostępnienia” na ekranie raportu, aby zobaczyć tu pliki.'),
+    'missing_database': ('이 DB를 저장 목록에서 찾을 수 없습니다. 위에서 다른 DB를 고르세요.',
+                         'This database is no longer in the saved list. Choose another one above.',
+                         'Tej bazy nie ma już na liście. Wybierz inną powyżej.'),
     'help': ('팀원이 Excel에서 읽는 공유 폴더를 고르세요. 기존 파일은 백업한 뒤 같은 이름으로 갱신합니다.',
              'Choose the team’s Excel source folder. The previous file is backed up before updating it under the same name.',
              'Wybierz folder źródłowy dla Excela. Poprzedni plik zostanie zarchiwizowany przed aktualizacją.'),
@@ -40,19 +51,33 @@ _TEXT = {
              'Zweryfikowane raporty:\n\n{files}\n\nFolder współdzielony: {path}\nWybierz Odśwież wszystko w Excelu.'),
 }
 
+_OUTCOME = Qt.ItemDataRole.UserRole + 1
+
 
 class TeamSharePage(QWidget):
+    start_requested = Signal()
+    report_requested = Signal(object)
+
     def __init__(self, language, runner, registry):
         super().__init__()
         self.runner, self.registry = runner, registry
         self.busy = False
         self.result = None
-        layout = QVBoxLayout(self)
+        self._list_failed = False
+        self._status = '', {}
+        content = QWidget()
+        self.empty_state = EmptyState()
+        self.empty_state.action.connect(self.start_requested)
+        self.stack = QStackedLayout(self)
+        self.stack.addWidget(content)
+        self.stack.addWidget(self.empty_state)
+        layout = QVBoxLayout(content)
         top, destination, footer = QHBoxLayout(), QHBoxLayout(), QHBoxLayout()
         self.db_label, self.batch_label, self.folder_label, self.help, self.status = [QLabel() for _ in range(5)]
         self.databases, self.batches = QComboBox(), QComboBox()
         self.folder = QLineEdit()
-        self.refresh, self.browse, self.publish, self.mail = [QPushButton() for _ in range(4)]
+        self.refresh, self.browse, self.publish, self.mail, self.report = [QPushButton() for _ in range(5)]
+        self.report.setProperty('primary', 'true')
         self.items = QListWidget()
         for label in (self.help, self.status):
             label.setWordWrap(True)
@@ -66,10 +91,12 @@ class TeamSharePage(QWidget):
         layout.addWidget(self.help)
         layout.addWidget(self.items, 1)
         footer.addWidget(self.status, 1)
+        footer.addWidget(self.report)
         footer.addWidget(self.mail)
         footer.addWidget(self.publish)
         layout.addLayout(footer)
-        self.refresh.clicked.connect(self.open_existing)
+        self.refresh.clicked.connect(lambda: self.open_existing(refresh=True))
+        self.report.clicked.connect(lambda: self.report_requested.emit(self.databases.currentData()))
         self.browse.clicked.connect(self._browse)
         self.publish.clicked.connect(self._publish)
         self.mail.clicked.connect(self._mail)
@@ -88,27 +115,81 @@ class TeamSharePage(QWidget):
                             (self.refresh, 'refresh'), (self.browse, 'browse'), (self.publish, 'publish'),
                             (self.mail, 'mail'), (self.help, 'help')):
             widget.setText(self.t(key))
+        self.report.setText(next_step_text(language, 'report'))
+        self.empty_state.set_content(self.t('no_database'), next_step_text(language, 'start'))
+        if self._status[0]:
+            self._render_status()
+        self._label_items()
         self._update()
 
-    def open_existing(self, preferred=None):
+    def _set_status(self, key='', **values):
+        self._status = key, values
+        self.status.setToolTip('')
+        self._render_status()
+
+    def _render_status(self):
+        key, values = self._status
+        text = self.t(key).format(**values) if key else ''
+        if key == 'done' and values['unlogged']:
+            text += '\n' + self.t('log')
+        self.status.setText(text)
+
+    def _show_error(self, error):
+        self._set_status()
+        self.status.setText(str(error))
+
+    def _label_items(self):
+        for index in range(self.items.count()):
+            item = self.items.item(index)
+            outcome = item.data(_OUTCOME)
+            name = item.data(Qt.ItemDataRole.UserRole)
+            item.setText(name if outcome is None else f'{name} · {self.t("ok" if outcome else "bad")}')
+
+    def _keeps_work(self, path, batch):
+        """Coming back to the same prepared files keeps the publication result and the typed folder."""
+        shown = [self.batches.itemData(index)[0] for index in range(self.batches.count())]
+        current = self.batches.currentData()
+        if self._list_failed or not shown or current is None or batch not in ('', current[0]):
+            return False
+        try:
+            return shown == [token for token, _ in share_batches(WorkspaceStore(path))]
+        except (OSError, ValueError, KeyError):
+            return False
+
+    def open_existing(self, preferred=None, *, batch='', refresh=False):
         if self.busy:
             return
-        selected = preferred or self.databases.currentData()
+        current = self.databases.currentData()
+        selected = preferred or current
         try:
             workspaces = saved_workspaces(self.registry)
         except OSError as error:
-            self.status.setText(str(error))
+            self._list_failed = True
+            if preferred is not None:
+                self.databases.blockSignals(True)
+                self.databases.setCurrentIndex(-1)
+                self.databases.blockSignals(False)
+                self._load_batches()
+            self._show_error(error)
+            self._update()
             return
+        keep = not refresh and current in workspaces and selected == current and self._keeps_work(current, batch)
+        self._list_failed = False
         self.databases.blockSignals(True)
         self.databases.clear()
         for path in workspaces:
             self.databases.addItem(path.name, path)
         if selected in workspaces:
             self.databases.setCurrentIndex(workspaces.index(selected))
+        elif preferred is not None:
+            self.databases.setCurrentIndex(-1)
         self.databases.blockSignals(False)
-        self._load_batches()
+        if keep:
+            self._update()
+            return
+        self._load_batches(batch=batch)
 
-    def _load_batches(self):
+    def _load_batches(self, *, batch=''):
         if self.busy:
             return
         path = self.databases.currentData()
@@ -119,11 +200,15 @@ class TeamSharePage(QWidget):
             if path is not None:
                 store = WorkspaceStore(path)
                 self.folder.setText(share_destination(store))
-                for token, batch in share_batches(store):
-                    self.batches.addItem(f'{batch["start"]} ~ {batch["end"]} · {token[:15]}', (token, batch))
+                for token, record in share_batches(store):
+                    self.batches.addItem(f'{record["start"]} ~ {record["end"]} · {token[:15]}', (token, record))
+                if batch:
+                    # Select nothing rather than an older set of files.
+                    tokens = [self.batches.itemData(index)[0] for index in range(self.batches.count())]
+                    self.batches.setCurrentIndex(tokens.index(batch) if batch in tokens else -1)
         except (OSError, ValueError, KeyError) as error:
             self._load_files()
-            self.status.setText(str(error))
+            self._show_error(error)
         else:
             self._load_files()
         finally:
@@ -139,9 +224,11 @@ class TeamSharePage(QWidget):
             if entry.get('sha256'):
                 item.setCheckState(Qt.CheckState.Checked)
             else:
-                item.setText(f'{entry["file"]} · {self.t("bad")}')
+                item.setData(_OUTCOME, False)
                 item.setToolTip(entry.get('error', ''))
-        self.status.setText('' if batch else self.t('empty'))
+        self._label_items()
+        missing = self.databases.currentData() is None
+        self._set_status('' if batch else 'missing_database' if missing else 'empty')
         self._update()
 
     def _selected(self):
@@ -149,6 +236,10 @@ class TeamSharePage(QWidget):
                 if self.items.item(i).checkState() == Qt.CheckState.Checked]
 
     def _update(self):
+        # A failed folder read is not an empty list, so its message stays visible.
+        self.stack.setCurrentIndex(1 if self.databases.count() == 0 and not self._list_failed else 0)
+        self.report.setVisible(self.databases.currentData() is not None and self.batches.count() == 0)
+        self.report.setEnabled(not self.busy)
         for widget in (self.databases, self.batches, self.folder, self.refresh, self.browse, self.items):
             widget.setEnabled(not self.busy)
         self.publish.setEnabled(not self.busy and bool(self._selected() and self.folder.text().strip()))
@@ -170,7 +261,7 @@ class TeamSharePage(QWidget):
         token = self.batches.currentData()[0]
         self.busy = True
         self.result = None
-        self.status.setText(self.t('working'))
+        self._set_status('working')
         self._update()
 
         def done(result):
@@ -182,14 +273,14 @@ class TeamSharePage(QWidget):
                 filename = item.data(Qt.ItemDataRole.UserRole)
                 if filename in results:
                     ok, detail = results[filename]
-                    item.setText(f'{filename} · {self.t("ok" if ok else "bad")}')
+                    item.setData(_OUTCOME, bool(ok))
                     item.setToolTip(detail)
                     if ok:
                         item.setCheckState(Qt.CheckState.Unchecked)
+            self._label_items()
             count = sum(ok for _, ok, _ in rows)
-            self.status.setText(self.t('done').format(ok=count, bad=len(rows) - count))
+            self._set_status('done', ok=count, bad=len(rows) - count, unlogged=bool(warning))
             if warning:
-                self.status.setText(self.status.text() + '\n' + self.t('log'))
                 self.status.setToolTip(warning)
 
         def finished():
@@ -197,8 +288,9 @@ class TeamSharePage(QWidget):
             self._update()
 
         if not self.runner.start('mart-share', lambda _: publish_shared(store, token, files, folder), JobCallbacks(
-            on_progress=lambda *_: None, on_success=done, on_error=lambda error: self.status.setText(str(error)), on_finished=finished,
+            on_progress=lambda *_: None, on_success=done, on_error=self._show_error, on_finished=finished,
         )):
+            self._set_status()
             finished()
 
     def _mail(self):
