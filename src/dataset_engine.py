@@ -109,17 +109,29 @@ def make_numeric_sql_expr(clean_col: str, number_format: str = "auto") -> str:
     Handles US/standard ('1,234.56') and European/Polish ('1 234,56' or '1234,56') formats
     without 100x magnification bugs.
     """
-    x = f'TRIM(CAST("{clean_col}" AS VARCHAR))'
-    fmt = (number_format or "auto").lower()
+    raw = f'CAST("{clean_col}" AS VARCHAR)'
+    fmt = (number_format or "auto").strip().lower()
+    polish = fmt in ("1 234,56", "1.234,56", "polish", "eu", "european")
+    english = fmt in ("1,234.56", "us", "standard")
+    x = f"TRIM({raw})"
+    if polish or english:
+        # TRY_CAST also accepts tabs and line breaks around a number. Remove
+        # outer whitespace before validation, leaving internal grouping intact.
+        x = f"regexp_replace({raw}, '^[[:space:]\\p{{Zs}}]+|[[:space:]\\p{{Zs}}]+$', '', 'g')"
     # Use direct Python unicode characters for spaces (U+00A0 and U+202F)
     sp = " .\xa0\u202f"
     eu_convert = f"REPLACE(regexp_replace({x}, '[{sp}]', '', 'g'), ',', '.')"
     us_convert = f"REPLACE({x}, ',', '')"
 
-    if fmt in ("1 234,56", "1.234,56", "polish", "eu", "european"):
-        body = eu_convert
-    elif fmt in ("1,234.56", "us", "standard"):
-        body = us_convert
+    if polish:
+        plain = r"[+-]?(?:[0-9]+(?:,[0-9]+)?|,[0-9]+)(?:[eE][+-]?[0-9]+)?"
+        spaces = " \xa0\u202f"
+        grouped = rf"[+-]?[0-9]{{1,3}}(?:(?:\.[0-9]{{3}})+|(?:[{spaces}][0-9]{{3}})+)(?:,[0-9]+)?"
+        body = f"CASE WHEN regexp_full_match({x}, '{plain}|{grouped}') THEN {eu_convert} END"
+    elif english:
+        plain = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+        grouped = r"[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]*)?"
+        body = f"CASE WHEN regexp_full_match({x}, '{plain}|{grouped}') THEN {us_convert} END"
     else:  # auto
         # Disambiguate comma:
         # 1. Obvious EU: contains thousands space/dot before comma (e.g. '1 234,56', '1.234,56')

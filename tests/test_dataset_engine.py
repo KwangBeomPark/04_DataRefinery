@@ -419,6 +419,28 @@ class TestDatasetEngine(unittest.TestCase):
         self.assertEqual(res.numeric_totals_after["매출액"], 3734567.0)
         self.assertEqual(res.numeric_totals_after["영업이익"], 30000.0)
 
+    def test_polish_inspection_rejects_mismatched_decimal_separator(self):
+        self.dataset.number_format = "polish"
+        self.registry.save_dataset(self.dataset)
+        write_test_csv(
+            self.input_dir / "sales_202401.csv",
+            [
+                ["거래선코드", "상품코드", "기준년월", "매출액", "영업이익"],
+                ["00123", "P001", "2024-01", "1 234,56", "12.34"],
+                ["00456", "P002", "2024-01", "12.34", ""],
+                ["00456", "P003", "2024-01", "1.234", ""],
+            ],
+        )
+        result = self.engine.accumulate_and_inspect()
+        self.assertEqual(result.numeric_totals_after, {"매출액": 2468.56, "영업이익": 0.0})
+        self.assertEqual(result.period_metrics[0].measures, result.numeric_totals_after)
+        self.assertFalse(result.is_valid)
+        for column in ("매출액", "영업이익"):
+            self.assertTrue(any(f"'{column}'" in error and "1건" in error for error in result.errors), result.errors)
+        self.assertTrue(any("'영업이익'" in error and "유효한 숫자 데이터가 전혀 없습니다" in error for error in result.errors))
+        with self.assertRaises(DatasetValidationError):
+            self.engine.approve_inspection(result.approval_token)
+
     def test_approval_token_binding_blocks_tampered_db_publishing(self):
         """Test that altering DuckDB after approval voids publishing."""
         write_test_csv(

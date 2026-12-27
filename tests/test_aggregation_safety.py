@@ -14,6 +14,7 @@ from src.data_aggregator import (
     AggregationOutputError,
     AggregationSpec,
     AggregatorError,
+    ColumnGroupRule,
     DerivedFormulaRule,
     _coerce_numeric_series,
     aggregate_dataset,
@@ -130,6 +131,31 @@ class TestAggregationSafety(unittest.TestCase):
         self.write_rows(["1.234,56", "1 234,56", "1\u00a0234,56", "1\u202f234,56"])
         result = aggregate_dataset(self.spec(number_mode="Polish", allow_output_overwrite=False))
         self.assertAlmostEqual(pd.read_csv(result.out_path)["sales"].iloc[0], 4938.24)
+
+    def test_csv_sums_preserve_source_decimals_through_chunk_folds(self):
+        cases = (
+            (["1 234,56", "12,34"], "1246.90"),
+            (["10000000000000000,0000", "0,0012"] + ["0"] * 8 + ["-10000000000000000,0000"], "0.0012"),
+        )
+        for values, expected in cases:
+            self.write_rows(values)
+            for chunksize in (1, 50):
+                with self.subTest(values=values, chunksize=chunksize):
+                    result = aggregate_dataset(self.spec(number_mode="Polish", chunksize=chunksize))
+                    with open(result.out_path, newline="", encoding="utf-8-sig") as handle:
+                        self.assertEqual(list(csv.DictReader(handle)), [{"customer": "001", "sales": expected}])
+
+    def test_csv_column_group_keeps_exact_sum_with_empty_cells(self):
+        with self.source.open("w", encoding="utf-8", newline="") as handle:
+            csv.writer(handle).writerows([
+                ("customer", "sales", "fee", "tax"), ("001", "1 234,56", "", "0,0001"),
+                ("001", "-", "12,34", ""),
+            ])
+        spec = self.spec(number_mode="Polish", chunksize=1, measure_sums=[],
+                         column_groups=[ColumnGroupRule("total", ["sales", "fee", "tax"])])
+        result = aggregate_dataset(spec)
+        with open(result.out_path, newline="", encoding="utf-8-sig") as handle:
+            self.assertEqual(list(csv.DictReader(handle)), [{"customer": "001", "total": "1246.9001"}])
 
     def test_wrong_notation_and_invalid_values_preserve_previous_output(self):
         for value in ("1.234,56", "1 234,56", "12,34", "NaN", "nan", "inf", "1e400", "(123)"):

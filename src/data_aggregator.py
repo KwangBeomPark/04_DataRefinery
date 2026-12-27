@@ -9,6 +9,7 @@ import re
 import threading
 import uuid
 from dataclasses import dataclass, field
+from decimal import Context, Decimal, localcontext
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import pandas as pd
@@ -616,11 +617,13 @@ def _apply_filters(df: pd.DataFrame, filters: Sequence[FilterCondition]) -> pd.D
     return df
 
 
-def _coerce_numeric_series(series: pd.Series, number_mode: str) -> Tuple[pd.Series, int]:
+def _coerce_numeric_series(
+    series: pd.Series, number_mode: str, exact_context: Context | None = None,
+) -> Tuple[pd.Series, int]:
     """Validate separator grouping before conversion; invalid values remain NaN."""
     if number_mode not in ("English", "Polish"):
         raise AggregatorError("지원하지 않는 숫자 표기입니다. English 또는 Polish를 선택하세요.")
-    if pd.api.types.is_numeric_dtype(series):
+    if exact_context is None and pd.api.types.is_numeric_dtype(series):
         numeric = series.astype(float)
         invalid = numeric.notna() & ~np.isfinite(numeric)
         return numeric.mask(invalid), int(invalid.sum())
@@ -643,7 +646,22 @@ def _coerce_numeric_series(series: pd.Series, number_mode: str) -> Tuple[pd.Seri
     valid_format &= ~(s.str.contains(r"[eE]", regex=True) & s.str.contains(grouping, regex=True))
     numeric_vals = pd.to_numeric(s_clean.where(valid_format), errors="coerce")
     invalid = ~missing & (~valid_format | numeric_vals.isna() | ~np.isfinite(numeric_vals))
-    return numeric_vals.mask(invalid), int(invalid.sum())
+    numeric_vals = numeric_vals.mask(invalid)
+    if exact_context is None:
+        return numeric_vals, int(invalid.sum())
+
+    # Keep the existing range/grammar checks, but parse accepted sums from the
+    # normalized text so conversion to Float64 cannot discard any digits.
+    accepted = s_clean.where(numeric_vals.notna())
+    # Keep the existing scientific underflow behavior and avoid expanding
+    # remote zero exponents when combining decimal values.
+    accepted = accepted.mask(numeric_vals.eq(0) & accepted.str.contains(r"[eE]", na=False), "0")
+    longest = accepted.str.len().max()
+    if pd.notna(longest):
+        # Float64 validation bounds nonzero magnitudes to 309 integer and
+        # 324 leading fractional places. Add input digits and carry for the sum.
+        exact_context.prec = max(exact_context.prec, 653 + int(longest))
+    return accepted.map(Decimal, na_action="ignore"), int(invalid.sum())
 
 
 @dataclass(frozen=True)
@@ -777,6 +795,7 @@ def _prepare_chunk_measures(
     number_mode: str,
     strict_numeric: bool = True,
     missing_counts: Optional[Dict[str, int]] = None,
+    exact_context: Context | None = None,
 ) -> int:
     """Number-clean each source column once, lay down the scratch columns, return coerced count."""
     sum_set = set(plan.sum_columns)
@@ -784,7 +803,8 @@ def _prepare_chunk_measures(
     for column in plan.source_columns:
         if column not in frame.columns:
             continue
-        numeric, coerced = _coerce_numeric_series(frame[column], number_mode)
+        sum_context = exact_context if column in sum_set else None
+        numeric, coerced = _coerce_numeric_series(frame[column], number_mode, sum_context)
         raw = frame[column].astype(str).str.strip()
         missing = frame[column].isna() | raw.isin(("", "-"))
         if missing_counts is not None and missing.any():
@@ -795,9 +815,10 @@ def _prepare_chunk_measures(
             raise AggregationNumericError(column, number_mode, coerced, examples)
         coerced_total += coerced
         for acc in plan.accumulators_for(column):
-            frame[acc.name] = _accumulator_values(numeric, acc.prepare)
+            accumulator_input = numeric.astype(float) if sum_context is not None and acc.prepare != "present" else numeric
+            frame[acc.name] = _accumulator_values(accumulator_input, acc.prepare)
         if column in sum_set:
-            frame[column] = numeric.fillna(0.0)
+            frame[column] = numeric.fillna(Decimal(0) if sum_context is not None else 0.0)
     return coerced_total
 
 
@@ -806,13 +827,14 @@ def _fold_group(
     group_keys: Sequence[str],
     plan: _MeasurePlan,
     stage: str,
+    exact_context: Context | None = None,
 ) -> pd.DataFrame:
     """Group one chunk (stage "chunk") or a concatenation of partial frames (stage "combine")."""
     grouped = frame.groupby(list(group_keys), as_index=False)
-    if plan.is_plain_sum:
-        # Untouched legacy path: same call, same column order, same bytes as before.
-        return grouped[plan.sum_columns].sum()
-    return grouped.agg(plan.aggregation_map(stage))
+    with localcontext(exact_context):
+        if plan.is_plain_sum:
+            return grouped[plan.sum_columns].sum()
+        return grouped.agg(plan.aggregation_map(stage))
 
 
 def _materialise_measures(frame: pd.DataFrame, plan: _MeasurePlan) -> None:
@@ -844,8 +866,11 @@ def _materialise_measures(frame: pd.DataFrame, plan: _MeasurePlan) -> None:
         frame.drop(columns=scratch, inplace=True)
 
 
-def _validate_finite_result(frame: pd.DataFrame, strict: bool) -> None:
-    if strict and not np.isfinite(frame.select_dtypes(include=[np.number]).to_numpy()).all():
+def _validate_finite_result(frame: pd.DataFrame, strict: bool, exact_columns: Sequence[str] = ()) -> None:
+    if not strict:
+        return
+    if (not np.isfinite(frame.select_dtypes(include=[np.number]).to_numpy()).all()
+            or any(not np.isfinite(frame[column].astype(float)).all() for column in exact_columns if column in frame)):
         raise AggregatorError("집계 결과가 지원하는 숫자 범위를 벗어났습니다. 새 결과를 저장하지 않았습니다.")
 
 
@@ -929,6 +954,7 @@ def aggregate_dataset(
 
     rule_columns = created_columns | {form.new_column for form in spec.derived_formulas}
     plan = _build_measure_plan(spec, all_measure_cols, rule_columns)
+    exact_context = Context(prec=329) if spec.output_format.lower() == "csv" else None
 
     file_size = os.path.getsize(file_path)
     total_coerced = 0
@@ -979,16 +1005,18 @@ def aggregate_dataset(
 
                 # Convert measure columns to numeric, lay down the per-function scratch
                 # columns, and track coerced errors
-                total_coerced += _prepare_chunk_measures(chunk_df, plan, spec.number_mode, spec.strict_numeric, missing_counts)
+                total_coerced += _prepare_chunk_measures(
+                    chunk_df, plan, spec.number_mode, spec.strict_numeric, missing_counts, exact_context,
+                )
 
                 # Reduce this chunk with each column's per-chunk function
-                grouped_chunk = _fold_group(chunk_df, effective_group_keys, plan, "chunk")
+                grouped_chunk = _fold_group(chunk_df, effective_group_keys, plan, "chunk", exact_context)
                 chunk_accumulators.append(grouped_chunk)
 
                 # Periodic memory fold: Merge every 10 chunks to prevent memory buildup
                 if len(chunk_accumulators) >= 10:
                     fold_df = pd.concat(chunk_accumulators, ignore_index=True)
-                    chunk_accumulators = [_fold_group(fold_df, effective_group_keys, plan, "combine")]
+                    chunk_accumulators = [_fold_group(fold_df, effective_group_keys, plan, "combine", exact_context)]
     except UnicodeDecodeError as exc:
         suggested = detect_encoding_precise(file_path, exclude=(encoding, "utf-8", "utf-8-sig"))
         raise AggregationEncodingError(exc, suggested_encoding=suggested) from exc
@@ -1004,7 +1032,7 @@ def aggregate_dataset(
         progress_callback(total_chunks, total_chunks, "Merging group aggregations...")
 
     merged_df = pd.concat(chunk_accumulators, ignore_index=True)
-    final_df = _fold_group(merged_df, effective_group_keys, plan, "combine")
+    final_df = _fold_group(merged_df, effective_group_keys, plan, "combine", exact_context)
 
     # 5. Apply Column Group rules (Summing multiple columns into one)
     # The sources are always the plain sums, whatever function the same column uses
@@ -1012,13 +1040,15 @@ def aggregate_dataset(
     for grp in spec.column_groups:
         srcs = [c for c in grp.source_columns if c in final_df.columns]
         if srcs:
-            final_df[grp.new_column] = final_df[srcs].sum(axis=1)
+            with localcontext(exact_context):
+                final_df[grp.new_column] = final_df[srcs].sum(axis=1)
         else:
             final_df[grp.new_column] = 0.0
 
     # 5b. Write mean / count / min / max value columns from their accumulators
     _materialise_measures(final_df, plan)
-    _validate_finite_result(final_df, spec.strict_numeric)
+    exact_columns = [*plan.sum_columns, *created_columns] if exact_context is not None else ()
+    _validate_finite_result(final_df, spec.strict_numeric, exact_columns)
 
     # 6. Apply Derived Formulas (e.g. Profit Rate = Profit / Sales, stored as a ratio)
     # Strictly calculated AFTER group summation!
@@ -1026,8 +1056,8 @@ def aggregate_dataset(
         num_col = form.numerator_column
         den_col = form.denominator_column
         
-        num_vals = final_df[num_col] if num_col in final_df.columns else pd.Series(0.0, index=final_df.index)
-        den_vals = final_df[den_col] if den_col in final_df.columns else pd.Series(0.0, index=final_df.index)
+        num_vals = final_df[num_col].astype(float) if num_col in final_df.columns else pd.Series(0.0, index=final_df.index)
+        den_vals = final_df[den_col].astype(float) if den_col in final_df.columns else pd.Series(0.0, index=final_df.index)
 
         # Safe division: where denominator is 0 or NaN, set to 0.0
         with np.errstate(divide="ignore", invalid="ignore"):

@@ -48,6 +48,21 @@ class TestDatasetProfilerAndResilience(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_make_numeric_sql_expr_checks_explicit_separator_grouping(self):
+        with duckdb.connect() as conn:
+            for mode, value, expected in (
+                ("polish", "12.34", None), ("1 234,56", "1.234,56", 1234.56),
+                ("polish", "1.234", 1234), ("polish", "1\u202f234,56", 1234.56),
+                ("polish", "\t\xa01 234,56\u202f\r", 1234.56), ("polish", "\t12.34\r", None),
+                ("polish", "1.234 567,89", None), ("polish", "-1,2e3", -1200),
+                ("us", "12,34", None), ("1,234.56", "\t1,234.56\r", 1234.56),
+                ("auto", "12.34", 12.34),
+            ):
+                with self.subTest(mode=mode, value=value):
+                    expr = make_numeric_sql_expr("amount", mode)
+                    parsed = conn.execute(f"SELECT {expr} FROM (SELECT ? AS amount)", [value]).fetchone()[0]
+                    self.assertEqual(float(parsed) if parsed is not None else None, expected)
+
     def test_profiler_auto_guess_roles(self):
         """Verify that profiler correctly detects period, keys, numerics, and codes with leading zeros."""
         csv_file = self.temp_path / "sales_sample.csv"
