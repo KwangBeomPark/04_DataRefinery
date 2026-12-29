@@ -11,6 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .capacity import ResourcePreflight
+from .customer_report import choose_monthly_measures
 from .engine import MartEngine, _hash_file, _ident, _period_kind, validate_mart_model
 from .storage import WorkspaceStore
 
@@ -18,11 +19,19 @@ _SAMPLE_CHARS = 2 * 1024 * 1024
 _RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$', re.IGNORECASE)
 
 
+def name_problem(name):
+    """Say why a name cannot become a database folder, or return an empty string."""
+    if not isinstance(name, str) or not name or name != name.strip():
+        return 'empty'
+    if any(ord(c) < 32 or c in '<>:"/\\|?*' for c in name):
+        return 'characters'
+    if name.endswith('.'):
+        return 'dot'
+    return 'reserved' if _RESERVED.fullmatch(name) else ''
+
+
 def _name(name):
-    if (not isinstance(name, str) or not name or name in ('.', '..') or
-            name != name.strip() or name.endswith('.') or
-            any(ord(c) < 32 or c in '<>:"/\\|?*' for c in name) or
-            _RESERVED.fullmatch(name)):
+    if name_problem(name):
         raise ValueError('사용할 수 없는 DB 폴더 이름입니다')
     return name
 
@@ -72,7 +81,7 @@ def _scan(model, path):
         header = reader.fieldnames
         if (not header or len({c.casefold() for c in header}) != len(header) or
                 set(header) != required):
-            raise ValueError('원본 헤더가 선택한 모델과 다릅니다')
+            raise ValueError('원본 CSV의 열 이름이 없거나 중복되었거나, 앞에서 설정한 열 이름과 다릅니다')
         for row in reader:
             rows += 1
             if None in row or any(v is None for v in row.values()):
@@ -81,6 +90,8 @@ def _scan(model, path):
             if any(not v or v != v.strip() for v in values):
                 raise ValueError('기간 또는 분할 값이 비어 있거나 앞뒤 공백이 있습니다')
             kinds.add(_period_kind(values[0]))
+            if not values[0].isascii():
+                raise ValueError('기간의 숫자는 반각으로 입력해야 합니다')
             scopes.add(values)
     if not rows:
         raise ValueError('원본에 데이터 행이 없습니다')
@@ -148,6 +159,7 @@ class PendingDatabase:
 def prepare_new_database(registry_root, directory_name, model, source_path, *, expected_source_hash,
                          preflight=None, account_mappings=(), on_phase=None):
     """Build and reconcile every source scope in a private sibling directory."""
+    account_mappings = tuple(account_mappings)
     if on_phase is not None:
         on_phase('source')
     root = Path(registry_root).resolve()
@@ -172,9 +184,11 @@ def prepare_new_database(registry_root, directory_name, model, source_path, *, e
             on_phase('staging')
         result = engine.load_all_scopes(model, [source], [source.name], complete=True)
         if _hash_file(source) != expected_source_hash:
-            raise ValueError('적재 중 원본이 변경되었습니다')
+            raise ValueError('자료를 넣는 중 원본이 변경되었습니다')
         if account_mappings:
             engine.save_account_mapping(account_mappings)
+        choose_monthly_measures(engine, excluded={
+            entry.source_column for entry in account_mappings if entry.measure_type == 'subtotal_excluded'})
         if on_phase is not None:
             on_phase('totals')
         catalog = engine.catalog()
@@ -182,13 +196,13 @@ def prepare_new_database(registry_root, directory_name, model, source_path, *, e
         scope_columns = (model.period_column, *model.partition_columns)
         loaded = {tuple(item['scope'][column] for column in scope_columns) for item in catalog['scopes']}
         if not reconciliation['matches'] or loaded != scopes:
-            raise ValueError('적재 결과 검증에 실패했습니다')
+            raise ValueError('넣은 자료의 검증에 실패했습니다')
         db = engine._connect()
         try:
             input_hashes = db.execute('SELECT input_hashes FROM mart_history').fetchall()
             if len(input_hashes) != len(scopes) or any(
                     json.loads(item[0]) != [expected_source_hash] for item in input_hashes):
-                raise ValueError('기간별 적재 중 원본 내용이 달라졌습니다')
+                raise ValueError('기간별로 자료를 넣는 중 원본 내용이 달라졌습니다')
             tables = {}
             names = [('dim_' + dim.name, 'sk') for dim in model.dimensions]
             names.append(('fact_' + model.fact_table, 'scope,row_key'))
@@ -198,7 +212,7 @@ def prepare_new_database(registry_root, directory_name, model, source_path, *, e
         finally:
             db.close()
         if model.duplicate_grain_policy == 'reject' and sum(x['rows'] for x in catalog['scopes']) != input_rows:
-            raise ValueError('원본과 적재 행 수가 다릅니다')
+            raise ValueError('원본과 DB에 든 행 수가 다릅니다')
         result = dict(result, input_rows=input_rows, scopes_loaded=len(scopes))
         return PendingDatabase(stage, store, target, source, expected_source_hash, result,
                                catalog, reconciliation, engine.sample(limit=100), tables)

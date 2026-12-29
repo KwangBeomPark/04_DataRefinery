@@ -46,7 +46,7 @@ def _state(db, dimension):
     model = json.loads(row[0])
     dim = next((d for d in model['dimensions'] if d['name'] == dimension), None)
     if dim is None:
-        raise ValueError('알 수 없는 차원입니다')
+        raise ValueError('알 수 없는 묶음입니다')
     revision = int(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0])
     exists = db.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='mart_user_fields'").fetchone()[0]
     fields = [r[0] for r in db.execute('SELECT name FROM mart_user_fields WHERE dimension=? ORDER BY name', [dimension]).fetchall()] if exists else []
@@ -64,7 +64,7 @@ def export_dimensions(engine, dimension, destination, unmapped_only=False):
             model, dim, revision, fields = _state(db, dimension)
             count = db.execute('SELECT count(*) FROM mart_dimensions WHERE dimension=?', [dimension]).fetchone()[0]
             if count > _MAX_ROWS:
-                raise ValueError('차원 멤버가 100,000개를 초과합니다')
+                raise ValueError('묶음의 항목이 100,000개를 초과합니다')
             rows = execute_visible(db, 'mapping_read',
                                    'SELECT natural_key,attributes FROM mart_dimensions WHERE dimension=? ORDER BY natural_key',
                                    [dimension]).fetchall()
@@ -122,7 +122,7 @@ def _inspect(engine, db, path):
     cached = load_workbook(path, read_only=True, data_only=True)
     try:
         if 'Members' not in formulas or '_meta' not in formulas:
-            raise ValueError('차원 교환 파일이 아닙니다')
+            raise ValueError('이 앱에서 내보낸 분류 파일이 아닙니다')
         metadata = json.loads(formulas['_meta']['A1'].value)
         model, dim, revision, old_fields = _state(db, metadata['dimension'])
         if metadata.get('version') != 1 or metadata.get('workspace') != engine.workspace.validate()['id']:
@@ -137,7 +137,7 @@ def _inspect(engine, db, path):
         next(cit)
         fixed = [_LOOKUP, *dim['key_columns'], *dim['attributes']]
         if header[:len(fixed)] != fixed:
-            raise ValueError('키 또는 원본 열이 변경되었습니다')
+            raise ValueError('Excel의 조회용 키, 대상을 구분하는 열 또는 원본 열의 이름이나 순서가 바뀌었습니다')
         fields = header[len(fixed):]
         while fields and fields[-1] is None:
             fields.pop()
@@ -149,7 +149,7 @@ def _inspect(engine, db, path):
         if (any(not isinstance(f, str) or not f.strip() or len(f) > 128 or f != f.strip() for f in fields)
                 or len({f.casefold() for f in fields}) != len(fields) or any(f.casefold() in reserved for f in fields)
                 or any(f not in fields for f in old_fields)):
-            raise ValueError('사용자 속성 이름이 비었거나 중복 또는 기존 열과 충돌합니다')
+            raise ValueError('내보낸 분류 열은 이름을 바꾸거나 지울 수 없습니다. 새 분류 열 이름은 앞뒤 공백 없이 1~128자로, 다른 열과 겹치지 않게 입력하세요')
         rows = execute_visible(db, 'mapping_read', 'SELECT natural_key,attributes FROM mart_dimensions WHERE dimension=?',
                                [dim['name']]).fetchall()
         source = {key: json.loads(attributes) for key, attributes in rows}
@@ -165,18 +165,18 @@ def _inspect(engine, db, path):
                 continue
             keys = vals[1:1 + len(dim['key_columns'])]
             if any(not isinstance(v, str) for v in keys):
-                raise ValueError('키는 원래의 텍스트여야 합니다')
+                raise ValueError('대상을 구분하는 열의 값은 내보낸 파일과 같은 텍스트여야 합니다')
             key = _json(keys)
             if vals[0] != key:
-                raise ValueError('조회용 키가 변경되었습니다: ' + str(keys))
+                raise ValueError('조회용 키나 대상을 구분하는 열의 값이 바뀌었습니다: ' + str(keys))
             if key in seen or key not in source:
-                raise ValueError('중복되거나 알 수 없는 키입니다: ' + str(keys))
+                raise ValueError('같은 대상이 두 번 나오거나 선택한 묶음에 없는 대상입니다: ' + str(keys))
             seen.add(key)
             attrs = vals[1 + len(keys):len(fixed)]
             expected_attrs = [source[key].get(n) for n in dim['attributes']]
             if any((v if v is not None else '') != ('' if expected is None else str(expected))
                    for v, expected in zip(attrs, expected_attrs)):
-                raise ValueError('원본 속성이 변경되었습니다: ' + str(keys))
+                raise ValueError('원본에서 온 열의 값이 바뀌었습니다: ' + str(keys))
             if any(v is not None for v in vals[len(fixed) + len(fields):]):
                 raise ValueError('헤더가 없는 열에 값이 있습니다')
             for i, name in enumerate(fields, start=len(fixed)):
@@ -186,7 +186,7 @@ def _inspect(engine, db, path):
                 if cell.data_type == 'f' and value is None:
                     raise ValueError('저장된 수식 결과가 없습니다. Excel에서 계산 후 저장하세요: ' + cell.coordinate)
                 if value is not None and not isinstance(value, str):
-                    raise ValueError('속성 값은 텍스트여야 합니다: ' + cell.coordinate)
+                    raise ValueError('분류 값은 텍스트여야 합니다: ' + cell.coordinate)
                 value = value or ''
                 previous = existing.get((key, name), '')
                 # Empty means no instruction; existing mappings are preserved.
@@ -254,7 +254,7 @@ def preview_dimensions(engine, path, *, dimension=None):
         current = _inspect(engine, db, path)
         if dimension is not None:
             if current['dimension'] != dimension:
-                raise ValueError('선택한 차원과 Excel 파일의 차원이 다릅니다')
+                raise ValueError('선택한 묶음과 Excel 파일의 묶음이 다릅니다')
             current['impact'] = _impact(db, current)
             current['workspace_path'] = str(engine.workspace.root)
         return current
@@ -321,7 +321,7 @@ def retry_import_log(engine, approval, pending):
         if (previous is None or not previous[2]
                 or previous[0] != pending['revision'] or destination.parent != backups
                 or destination.name != previous[2]):
-            raise ValueError('엑셀 매핑의 적용 기록을 현재 DB에서 찾을 수 없습니다')
+            raise ValueError('Excel 분류의 적용 기록을 현재 DB에서 찾을 수 없습니다')
         _finalize_import_log(destination, receipt, previous[0], pending.get('close_warning'))
     return {'changed': previous[1], 'revision': previous[0], 'retried': True, 'backup': str(destination)}
 

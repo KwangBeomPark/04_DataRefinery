@@ -44,12 +44,12 @@ from src.update_checker import (
 from src.version import __version__
 
 _WORK_MENU = {
-    "ko": ("새 DB 만들기", "월 자료 추가", "차원 매핑 관리", "보고서 뽑기", "팀에 공유",
+    "ko": ("새 DB 만들기", "월 자료 추가", "대상별 분류 관리", "보고서 뽑기", "팀에 공유",
            "기존 DWH 작업공간", "기존 데이터셋 배포", "보조 도구", "CSV 구조 복구",
            "일회성 피벗 집계", "프로모션 변환"),
-    "en": ("Create database", "Add a month", "Manage dimension mappings", "Create reports", "Share with team",
+    "en": ("Create database", "Add a month", "Manage classifications", "Create reports", "Share with team",
            "Existing DWH workspace", "Existing dataset publisher", "Tools", "Repair CSV", "One-off pivot", "Convert promotions"),
-    "pl": ("Utwórz bazę", "Dodaj miesiąc", "Zarządzaj mapowaniem wymiarów", "Twórz raporty", "Udostępnij zespołowi",
+    "pl": ("Utwórz bazę", "Dodaj miesiąc", "Zarządzaj klasyfikacją", "Twórz raporty", "Udostępnij zespołowi",
            "Dotychczasowa hurtownia", "Dotychczasowa publikacja danych", "Narzędzia", "Napraw CSV",
            "Jednorazowa tabela przestawna", "Konwertuj promocje"),
 }
@@ -235,7 +235,7 @@ class MainWindow(QMainWindow):
         top_layout.addWidget(self.btn_update_now)
 
         # Update and application information menu.
-        self.btn_settings = QPushButton("업데이트 / 정보 ▾")
+        self.btn_settings = QPushButton("업데이트 / 정보")
         self.menu_settings = QMenu(self)
         self.act_auto_update = self.menu_settings.addAction("새 버전 자동 확인")
         self.act_auto_update.setCheckable(True)

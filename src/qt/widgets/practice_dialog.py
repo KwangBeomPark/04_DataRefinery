@@ -25,6 +25,7 @@ _TEXT = {
     'explain': ('색칠한 {count}줄은 {month} {customer}의 매출입니다. {values} = {total}. 아래에 처음 나오는 보고서 첫 줄의 Net Sales와 같은 값입니다.',
                 'The {count} shaded rows are {month} sales for {customer}. {values} = {total}, the same Net Sales as the first line of the report that opens below.',
                 'Zaznaczone wiersze ({count}) to sprzedaż {customer} za {month}. {values} = {total}, tyle samo co Net Sales w pierwszym wierszu raportu otwartego poniżej.'),
+    'included': ('{row} · 첫 합계에 포함', '{row} · in the first total', '{row} · w pierwszej sumie'),
     'building': ('예제 보고서를 만들고 있습니다…', 'Building the example report…', 'Tworzenie przykładowego raportu…'),
     'failed': ('예제를 만들지 못했습니다. {detail}', 'Could not build the example. {detail}', 'Nie udało się utworzyć przykładu. {detail}'),
     'report_name': ('거래처별 월 매출', 'Monthly sales by customer', 'Miesięczna sprzedaż według klienta'),
@@ -68,7 +69,6 @@ class PracticeDialog(QDialog):
         self.source = QTableWidget(len(rows), len(COLUMNS))
         self.source.setHorizontalHeaderLabels(COLUMNS)
         self.source.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.source.horizontalHeader().setDefaultSectionSize(118)
         self.source.verticalHeader().setDefaultSectionSize(24)
         for row_index, row in enumerate(rows):
             for column, value in enumerate(row):
@@ -76,6 +76,11 @@ class PracticeDialog(QDialog):
                 if row_index in matching:
                     item.setBackground(QColor('#FFEBC2'))
                 self.source.setItem(row_index, column, item)
+        # Marked in words as well, because shading alone is easy to miss.
+        self.source.setVerticalHeaderLabels([
+            self.t('included').format(row=index + 1) if index in matching else str(index + 1) for index in range(len(rows))
+        ])
+        self.source.resizeColumnsToContents()
         source_layout.addWidget(self.source, 1)
         splitter.addWidget(source_pane)
 

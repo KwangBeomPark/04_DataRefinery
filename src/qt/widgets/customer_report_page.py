@@ -22,8 +22,10 @@ from src.mart.report_excel import apply_settings, export_settings, preview_setti
 from src.mart.team_share import prepare_share_batch
 
 from ..dialogs import info_dialog
+from ..error_text import error_text, known_error
 from .database_view_page import _GridModel
 from .empty_state import EmptyState, next_step_text
+from .page_helpers import BusyBar, fit_contents, set_primary
 from .report_excel_dialog import excel_text, review_excel_settings, workbook_error_text
 from .sql_view import SqlView
 
@@ -31,23 +33,23 @@ from .sql_view import SqlView
 _TEXT = {
     'report': ('거래선 월간 수익성', 'Monthly customer profitability', 'Miesięczna rentowność klientów'),
     'monthly': ('기본 월별 집계', 'Monthly summary', 'Podsumowanie miesięczne'),
-    'dataset': ('데이터셋', 'Dataset', 'Zestaw danych'),
+    'dataset': ('보고서', 'Report', 'Raport'),
     'edit': ('설정 편집', 'Edit settings', 'Edytuj ustawienia'),
     'copy': ('복제해 편집', 'Duplicate and edit', 'Powiel i edytuj'),
     'copy_preset': ('기본 템플릿은 복제해서 설정을 바꿀 수 있습니다.',
                     'Duplicate a preset to change its settings.', 'Powiel szablon, aby zmienić jego ustawienia.'),
     'copy_name': ('{name} 사본', '{name} copy', '{name} — kopia'),
     'dataset_name': ('이름', 'Name', 'Nazwa'),
-    'dataset_saved': ('데이터셋 설정 저장 완료', 'Dataset settings saved', 'Zapisano ustawienia zestawu'),
-    'groups': ('차원 열 · 행 기준', 'Dimensions · group rows by', 'Wymiary · grupowanie wierszy'),
-    'measures': ('팩트 열 · 합계', 'Fact columns · sum', 'Kolumny faktów · suma'),
+    'dataset_saved': ('보고서 설정 저장 완료', 'Report settings saved', 'Zapisano ustawienia raportu'),
+    'groups': ('대상별 묶음과 기간 열 · 결과를 나누는 기준', 'Group and period columns · one row per combination', 'Kolumny grup i okresu · podział wierszy'),
+    'measures': ('숫자 열 · 합계', 'Number columns · sum', 'Kolumny liczbowe · suma'),
     'search': ('열 이름 검색', 'Find a column', 'Znajdź kolumnę'),
-    'editor_help': ('CSV에 넣을 열을 체크하세요. 고른 차원 조합마다 결과 한 행이 만들어집니다.',
-                    'Check the CSV columns. Each selected dimension combination produces one row.',
-                    'Zaznacz kolumny CSV. Każda kombinacja wybranych wymiarów tworzy jeden wiersz.'),
-    'editor_missing': ('이름을 입력하고 차원 열 1~16개, 팩트 열 1개 이상과 필터 조건을 확인하세요.',
-                       'Enter a name, choose 1–16 dimensions and at least one fact column, and check the filter.',
-                       'Wpisz nazwę, wybierz od 1 do 16 wymiarów i co najmniej jedną kolumnę faktów oraz sprawdź filtr.'),
+    'editor_help': ('CSV에 넣을 열을 체크하세요. 왼쪽에서 고른 열의 값 조합마다 결과 한 행이 만들어집니다.',
+                    'Check the CSV columns. Each combination of values in the columns on the left produces one row.',
+                    'Zaznacz kolumny CSV. Każda kombinacja wartości w kolumnach po lewej tworzy jeden wiersz.'),
+    'editor_missing': ('이름을 입력하고 결과를 나누는 열 1~16개, 숫자 열 1개 이상과 필터 조건을 확인하세요.',
+                       'Enter a name, choose 1–16 group or period columns and at least one number column, and check the filter.',
+                       'Wpisz nazwę, wybierz od 1 do 16 kolumn grup lub okresu i co najmniej jedną kolumnę liczbową oraz sprawdź filtr.'),
     'missing_fields': ('현재 DB에 없는 열 · {fields}', 'Columns no longer in this database · {fields}',
                        'Kolumny niedostępne w tej bazie · {fields}'),
     'edit_copy': ('필터나 열이 빠진 채 기존 파일명이 재사용되지 않도록 복제해 새 설정을 저장하세요.',
@@ -55,16 +57,19 @@ _TEXT = {
                   'Powiel i zapisz nową definicję, aby dotychczasowy plik zachował swoje ustawienia.'),
     'batch': ('여러 개 실행', 'Run multiple', 'Uruchom kilka'),
     'prepare': ('배포용 CSV 준비', 'Prepare CSVs for sharing', 'Przygotuj CSV do udostępnienia'),
-    'prepared': ('C 드라이브에 배포용 CSV {saved}개 준비 · 실패 {failed}개. ‘팀에 공유’에서 이어서 배포하세요.',
+    'prepared': ('이 PC에 배포용 CSV {saved}개 준비 · 실패 {failed}개. ‘팀에 공유’에서 이어서 배포하세요.',
                  'Prepared {saved} CSVs locally · Failed {failed}. Continue in Share with team to publish.',
                  'Przygotowano lokalnie: {saved} · Błędy: {failed}. Opublikuj w „Udostępnij zespołowi”.'),
-    'batch_help': ('체크한 데이터셋을 위에서부터 같은 기간으로 하나씩 저장합니다.',
-                   'Save checked datasets from top to bottom for the same period.',
-                   'Zapisz zaznaczone zestawy od góry do dołu dla tego samego okresu.'),
+    'prepared_none': ('준비된 파일이 없습니다. 실패 이유를 확인한 뒤 다시 준비하세요.',
+                      'No files were prepared. Check why they failed, then prepare them again.',
+                      'Nie przygotowano żadnych plików. Sprawdź przyczyny błędów i przygotuj je ponownie.'),
+    'batch_help': ('체크한 보고서를 위에서부터 같은 기간으로 하나씩 저장합니다.',
+                   'Save checked reports from top to bottom for the same period.',
+                   'Zapisz zaznaczone raporty od góry do dołu dla tego samego okresu.'),
     'batch_results': ('순차 실행 결과', 'Batch results', 'Wyniki wykonania'),
     'batch_done': ('CSV 저장 {saved}개 · 실패 {failed}개', 'Saved {saved} CSVs · Failed {failed}',
                    'Zapisano pliki CSV: {saved} · Błędy: {failed}'),
-    'batch_headers': ('데이터셋|상태|파일 또는 상세', 'Dataset|Status|File or details', 'Zestaw danych|Stan|Plik lub szczegóły'),
+    'batch_headers': ('보고서|상태|파일 또는 상세', 'Report|Status|File or details', 'Raport|Stan|Plik lub szczegóły'),
     'batch_saved': ('저장 완료', 'Saved', 'Zapisano'),
     'batch_failed': ('실패', 'Failed', 'Błąd'),
     'db': ('DB 선택', 'Database', 'Baza danych'),
@@ -76,24 +81,24 @@ _TEXT = {
                          'This database is no longer in the saved list. Choose another one above.',
                          'Tej bazy nie ma już na liście. Wybierz inną powyżej.'),
     'share': ('팀에 공유', 'Share with team', 'Udostępnij zespołowi'),
-    'empty': ('데이터셋을 사용하려면 적재된 DB와 합산할 지표가 필요합니다.',
-              'Datasets need loaded data and a measure with SUM aggregation.',
-              'Zestawy wymagają wczytanych danych i miary z agregacją SUM.'),
+    'empty': ('보고서를 만들려면 자료가 든 DB와 합산할 숫자 열이 필요합니다.',
+              'Reports need a database with data and a number column that can be summed.',
+              'Raporty wymagają bazy z danymi i kolumny liczbowej do sumowania.'),
     'grain': ('한 행 · {group} | 필터 · {filter}', 'One row per {group} | Filter · {filter}',
               'Jeden wiersz na {group} | Filtr · {filter}'),
-    'start': ('시작 월', 'From month', 'Od miesiąca'),
-    'end': ('종료 월', 'To month', 'Do miesiąca'),
+    'start': ('시작', 'From', 'Od'),
+    'end': ('종료', 'To', 'Do'),
     'filter': ('필터 열', 'Filter column', 'Kolumna filtra'),
     'filter_value': ('일치하는 값', 'Matching value', 'Pasująca wartość'),
     'all': ('전체', 'All rows', 'Wszystkie wiersze'),
     'unmapped': ('(빈 값)', '(Blank value)', '(Pusta wartość)'),
     'preview': ('미리보기', 'Preview', 'Podgląd'),
-    'checks': ('합계 검산 보기', 'View totals check', 'Pokaż kontrolę sum'),
+    'checks': ('합계 비교 보기', 'Compare totals', 'Porównaj sumy'),
     'save': ('CSV 저장', 'Save CSV', 'Zapisz CSV'),
-    'ready': ('데이터셋과 기간을 확인하고 미리보기를 누르세요.', 'Check the dataset and period, then select Preview.',
-              'Sprawdź zestaw i okres, a następnie wybierz Podgląd.'),
-    'invalid_period': ('종료 월은 시작 월 이후로 선택하세요.', 'The end month must be at or after the start month.',
-                       'Miesiąc końcowy nie może być wcześniejszy niż początkowy.'),
+    'ready': ('보고서와 기간을 확인하고 미리보기를 누르세요.', 'Check the report and period, then select Preview.',
+              'Sprawdź raport i okres, a następnie wybierz Podgląd.'),
+    'invalid_period': ('종료 기간은 시작 기간과 같거나 그 뒤로 고르세요.', 'The end period must be the same as or after the start period.',
+                       'Okres końcowy nie może być wcześniejszy niż początkowy.'),
     'working': ('보고서를 처리하고 있습니다…', 'Processing the report…', 'Przetwarzanie raportu…'),
     'wait': ('보고서 작업이 끝나면 창을 닫을 수 있습니다.', 'You can close the window when the report finishes.',
              'Okno można zamknąć po zakończeniu raportu.'),
@@ -103,12 +108,18 @@ _TEXT = {
     'rows': ('결과 {count:,}행 · 처음 {sample:,}행 표시 · {columns}열',
              '{count:,} rows · first {sample:,} shown · {columns} columns',
              'Wiersze: {count:,} · pokazano: {sample:,} · kolumny: {columns}'),
-    'verified': ('지표 {count}개 합계 일치', 'Totals match for {count} measures', 'Zgodne sumy dla {count} miar'),
-    'mismatch': ('합계 차이 또는 빈 금액이 있습니다. 검산을 확인하세요.',
-                 'Totals differ or values are blank. Check the totals before saving.',
-                 'Sumy się różnią lub wartości są puste. Sprawdź kontrolę sum.'),
-    'blank_key': ('결과 {count:,}행에 빈 행 기준 키가 있습니다.', '{count:,} result rows have a blank grouping key.',
-                  'Wiersze z pustym kluczem grupowania: {count:,}.'),
+    'verified': ('숫자 열 {count}개 합계 일치', 'Totals match for {count} number columns', 'Zgodne sumy kolumn liczbowych: {count}'),
+    'mismatch': ('합계가 다르거나 숫자 열에 빈칸이 있어 저장할 수 없습니다. ‘합계 비교 보기’를 확인하세요.',
+                 'The report cannot be saved because totals differ or a number column has blanks. Select Compare totals to see which.',
+                 'Nie można zapisać raportu: sumy się różnią lub kolumna liczbowa ma puste wartości. Wybierz Porównaj sumy.'),
+    'blank_measures': ('빈칸이 있는 열 · {columns}. 저장하려면 ‘복제해 편집’에서 이 열을 뺀 보고서를 만드세요.',
+                       'Columns with blank values · {columns}. To save, use “Duplicate and edit” and leave them out.',
+                       'Kolumny z pustymi wartościami · {columns}. Aby zapisać, użyj „Powiel i edytuj” i pomiń te kolumny.'),
+    'blank_period': ('빈칸이 있는 열 · {columns}. 빈칸이 없는 기간을 고르면 저장할 수 있습니다.',
+                     'Columns with blank values · {columns}. Choose a period without blanks to save.',
+                     'Kolumny z pustymi wartościami · {columns}. Aby zapisać, wybierz okres bez pustych wartości.'),
+    'blank_key': ('결과 {count:,}행에서 결과를 나누는 열에 빈칸이 있습니다.', '{count:,} result rows have a blank value in a column used to group the report.',
+                  'Wiersze z pustą wartością w kolumnie grupującej wyniki: {count:,}.'),
     'changed': ('DB가 바뀌었습니다. 미리보기를 다시 실행한 뒤 저장하세요.',
                 'The database changed. Preview the report again before saving.',
                 'Baza uległa zmianie. Odśwież podgląd raportu przed zapisaniem.'),
@@ -118,8 +129,8 @@ _TEXT = {
     'exists': ('같은 이름의 파일이 있습니다. 다른 이름으로 저장하세요.',
                'A file already has that name. Save under a different name.',
                'Plik o tej nazwie już istnieje. Zapisz pod inną nazwą.'),
-    'check_headers': ('지표|DB 합계|CSV 합계|빈 값 행', 'Measure|Database total|CSV total|Rows with blank values',
-                      'Miara|Suma w bazie|Suma CSV|Wiersze z brakami'),
+    'check_headers': ('숫자 열|DB 합계|CSV 합계|빈 값 행', 'Number column|Database total|CSV total|Rows with blank values',
+                      'Kolumna liczbowa|Suma w bazie|Suma CSV|Wiersze z brakami'),
 }
 
 
@@ -130,7 +141,7 @@ class CustomerReportPage(QWidget):
     def __init__(self, language, runner, registry):
         super().__init__()
         self.language, self.runner, self.registry = language, runner, registry
-        self.busy = False
+        self.busy = self._work_running = False
         self.options = None
         self.result = None
         self._excel_review = None
@@ -150,6 +161,7 @@ class CustomerReportPage(QWidget):
         top = QHBoxLayout()
         self.db_label, self.dataset_label = QLabel(), QLabel()
         self.databases = QComboBox()
+        fit_contents(self.databases, 300)
         self.datasets = QComboBox()
         self.datasets.setMinimumContentsLength(18)
         self.datasets.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -174,6 +186,8 @@ class CustomerReportPage(QWidget):
         controls = QHBoxLayout()
         self.start_label, self.end_label = QLabel(), QLabel()
         self.start, self.end = QComboBox(), QComboBox()
+        fit_contents(self.start)
+        fit_contents(self.end)
         for widget in (self.start_label, self.start, self.end_label, self.end):
             controls.addWidget(widget)
         controls.addStretch(1)
@@ -194,10 +208,11 @@ class CustomerReportPage(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setDefaultSectionSize(145)
         layout.addWidget(self.table, 1)
+        self.busy_bar = BusyBar()
+        layout.addWidget(self.busy_bar)
 
         footer = QHBoxLayout()
         self.check_button, self.save_button, self.share_button = QPushButton(), QPushButton(), QPushButton()
-        self.share_button.setProperty('primary', 'true')
         footer.addWidget(self.status, 1)
         footer.addWidget(self.check_button)
         footer.addWidget(self.save_button)
@@ -276,7 +291,7 @@ class CustomerReportPage(QWidget):
             return
         # Coming back from another screen keeps the finished work unless the database changed.
         keep = (preferred is None and not refresh and current in workspaces and self.options is not None
-                and self._status[0] not in ('error', 'changed') and self._loaded_files == self._file_state(current))
+                and self._status[0] not in ('error', 'known_error', 'changed') and self._loaded_files == self._file_state(current))
         self.databases.blockSignals(True)
         self.databases.clear()
         for path in workspaces:
@@ -493,10 +508,11 @@ class CustomerReportPage(QWidget):
             def prepared(result):
                 self._prepared_batch, entries = result
                 count = sum(bool(item['sha256']) for item in entries)
-                self._set_status('prepared', saved=count, failed=len(entries) - count)
+                self._set_status('prepared' if count else 'prepared_none', saved=count, failed=len(entries) - count)
                 if count != len(entries):
                     self._show_table('batch_results', 'batch_headers', [
-                        (item['file'], self.t('batch_saved' if item['sha256'] else 'batch_failed'), item['error']) for item in entries
+                        (item['file'], self.t('batch_saved' if item['sha256'] else 'batch_failed'),
+                         error_text(self.language, item['error']) if item['error'] else '') for item in entries
                     ])
 
             self._run(lambda engine: prepare_share_batch(engine, datasets, first, last), prepared)
@@ -508,7 +524,7 @@ class CustomerReportPage(QWidget):
 
         def done(outcomes):
             names = {dataset.id: self._dataset_name(dataset) for dataset in datasets}
-            rows = [(names[token], self.t('batch_saved' if path else 'batch_failed'), str(path) if path else detail)
+            rows = [(names[token], self.t('batch_saved' if path else 'batch_failed'), str(path) if path else error_text(self.language, detail))
                     for token, path, detail in outcomes]
             saved_count = sum(path is not None for _, path, _ in outcomes)
             self._set_status('batch_done', saved=saved_count, failed=len(rows) - saved_count)
@@ -582,7 +598,14 @@ class CustomerReportPage(QWidget):
             elif result.matches:
                 self._set_status('verified', count=len(result.checks))
             else:
-                self._set_status('mismatch')
+                blank = [name for name, *_, missing in result.checks if missing]
+                # A real difference in another column must not be hidden behind the blanks.
+                if blank and all(source == output for _, source, output, missing in result.checks if not missing):
+                    more = ' …' if len(blank) > 5 else ''
+                    self._set_status('blank_measures' if len(blank) < len(result.checks) else 'blank_period',
+                                     columns=', '.join(blank[:5]) + more)
+                else:
+                    self._set_status('mismatch')
 
         self._run(lambda engine: preview_report(engine, first, last, dataset), done)
 
@@ -620,6 +643,9 @@ class CustomerReportPage(QWidget):
         target = Path(filename)
         if not target.suffix:
             target = target.with_suffix('.csv')
+        if target.exists():
+            self._set_status('exists')
+            return
         self._run(lambda engine: save_report_csv(engine, result, target),
                   lambda saved: self._set_status('saved', path=str(saved)))
 
@@ -627,13 +653,23 @@ class CustomerReportPage(QWidget):
         path = self.databases.currentData()
         if path is None or self.busy:
             return
-        self.busy = True
+        self.busy = self._work_running = True
         self._set_status('working')
+
+        def ended(show):
+            # Some results open a window before the job is closed; the bar must not keep moving behind it.
+            def shown(outcome):
+                self._work_running = False
+                self.busy_bar.hide()
+                show(outcome)
+            return shown
 
         def failed(error):
             if isinstance(error, ReportChangedError):
                 self.result = None
                 self._set_status('changed')
+            elif known_error(self.language, error):
+                self._set_status('known_error', error=error)
             else:
                 self._set_status('exists' if isinstance(error, FileExistsError) else 'error')
             self.status.setToolTip(str(error))
@@ -642,14 +678,14 @@ class CustomerReportPage(QWidget):
             MartEngine(WorkspaceStore(path), preflight=ResourcePreflight() if preflight else None),
         ))
         if not self.runner.start('mart-customer-report', work, JobCallbacks(
-            on_progress=lambda *_: None, on_success=success, on_error=failure or failed, on_finished=self._finished,
+            on_progress=lambda *_: None, on_success=ended(success), on_error=ended(failure or failed), on_finished=self._finished,
         )):
             self._set_status('error')
             self._finished()
 
     def _finished(self):
         self.sql_view.finish()
-        self.busy = False
+        self.busy = self._work_running = False
         self._render()
         if self._excel_review is not None:
             pending, self._excel_review = self._excel_review, None
@@ -667,12 +703,19 @@ class CustomerReportPage(QWidget):
         key, values = self._status
         if key in ('excel_exported', 'excel_applied'):
             self.status.setText(excel_text(self.language, 'exported' if key == 'excel_exported' else 'saved'))
+        elif key == 'known_error':
+            self.status.setText(error_text(self.language, values['error']))
         else:
             self.status.setText(self.t(key).format(**values))
         # A failed folder read is not an empty list, so its message stays visible.
         self.stack.setCurrentIndex(1 if self.databases.count() == 0 and key != 'error' else 0)
         self.share_button.setVisible(key == 'prepared' and values['saved'] > 0)
         self.share_button.setEnabled(not self.busy)
+        self.busy_bar.setVisible(self._work_running)
+        # With a result on screen, saving and sharing are equal choices, so neither is filled.
+        shared = key == 'prepared' and values['saved'] > 0
+        set_primary(self.share_button, shared)
+        set_primary(self.preview_button, self.result is None and not shared)
         first, last = self.start.currentData(), self.end.currentData()
         ready = not self.busy and first is not None and last is not None
         self.databases.setEnabled(not self.busy)

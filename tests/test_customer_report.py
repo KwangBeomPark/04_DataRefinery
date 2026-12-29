@@ -90,6 +90,12 @@ class CustomerReportTests(unittest.TestCase):
         self.assertEqual(preview_report(self.engine, '202601', '202602', empty).total_rows, 1)
         self.assertEqual(preview_report(self.engine, '202601', '202602', retail).total_rows, 1)
         output = self.root / 'report.csv'
+        # A refused save must raise the exact message that the screens translate.
+        from src.qt.error_text import known_error
+        with self.assertRaises(ValueError) as refused:
+            save_report_csv(self.engine, replace(preview, total_rows=0), self.root / 'refused.csv')
+        self.assertTrue(known_error('ko', refused.exception))
+        self.assertFalse((self.root / 'refused.csv').exists())
         self.assertEqual(save_report_csv(self.engine, preview, output), output)
         with output.open(encoding='utf-8-sig', newline='') as handle:
             rows = list(csv.reader(handle))
@@ -225,10 +231,10 @@ class CustomerReportTests(unittest.TestCase):
         page.folder.setText(str(shared))
         with patch('src.qt.widgets.team_share_page.confirm_dialog', return_value=True):
             page.publish.click()
-        deadline = time.monotonic() + 10
-        while page.busy and time.monotonic() < deadline:
-            self.app.processEvents()
-            time.sleep(0.01)
+            deadline = time.monotonic() + 10
+            while page.busy and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
         self.assertFalse(page.busy)
         self.assertTrue(page.mail.isEnabled(), page.status.text())
         with patch('src.qt.widgets.team_share_page.QDesktopServices.openUrl', return_value=True) as opened:
@@ -408,7 +414,7 @@ class CustomerReportTests(unittest.TestCase):
 
             with (patch('src.qt.widgets.sql_view.QDialog.exec', view_sql),
                   patch('src.qt.widgets.sql_view.QApplication.clipboard') as clipboard):
-                page.sql_view.click()
+                page.sql_view.view.trigger()
             clipboard.return_value.setText.assert_called_once_with(statement.sql)
             output = self.root / 'qt.csv'
             with patch('src.qt.widgets.customer_report_page.QFileDialog.getSaveFileName', return_value=(str(output), 'CSV')):

@@ -32,6 +32,7 @@ MEASURES = (
 )
 PREVIEW_LIMIT = 50
 PRESET_IDS = frozenset(('profit', 'monthly'))
+_MONTHLY_MEASURES = 'monthly_measures'
 
 
 class ReportChangedError(ValueError):
@@ -131,6 +132,37 @@ def _write_catalog(engine, datasets, database_number=None):
     ]}, windows_user_owned=True)
 
 
+def choose_monthly_measures(engine, *, excluded=()):
+    """Fix the monthly summary's columns once, while the database is being created.
+
+    One blank amount empties that month's total and blocks saving, so columns with blanks stay out.
+    Databases without this entry keep their single-column summary, because team files may use it.
+    """
+    with engine.workspace.lock(), closing(engine._connect(create=True)) as db:
+        model = json.loads(db.execute("SELECT value FROM mart_meta WHERE key='model'").fetchone()[0])
+        measures = [m for m in model['measures'] if not {m['column'], m['name']} & set(excluded)]
+        if not measures:
+            return
+        counts = ','.join('COUNT(' + _ident(m['name']) + ')' for m in measures)
+        total, *filled = db.execute('SELECT COUNT(*),' + counts + ' FROM ' + _ident('fact_' + model['fact_table'])).fetchone()
+        # With blanks everywhere, one column is still better than falling back to an excluded subtotal.
+        columns = [m['column'] for m, count in zip(measures, filled) if count == total] or [measures[0]['column']]
+        db.execute('INSERT INTO mart_meta VALUES (?, ?)', [_MONTHLY_MEASURES, json.dumps(columns, ensure_ascii=False)])
+
+
+def _sum_measures(model):
+    available = {m['column']: m for m in model['measures'] if m.get('aggregation', 'sum') == 'sum'}
+    return available, tuple(dict.fromkeys([*(m for m in MEASURES if m in available), *available]))
+
+
+def monthly_measures(db, model):
+    """The monthly summary's columns: the ones fixed at creation, or one for a database without that entry."""
+    _, measures = _sum_measures(model)
+    saved = db.execute('SELECT value FROM mart_meta WHERE key=?', [_MONTHLY_MEASURES]).fetchone()
+    chosen = json.loads(saved[0]) if saved else ()
+    return tuple(name for name in measures if name in chosen) or measures[:1]
+
+
 def _options(engine, db, model):
     fields = [model['period_column'], *model.get('partition_columns', ()), *model.get('row_key_columns', ())]
     managed = {}
@@ -145,8 +177,7 @@ def _options(engine, db, model):
             fields.append(field)
             managed[field] = dim
     groups = tuple(dict.fromkeys([*(field for field in GROUPS if field in fields), *fields]))
-    available = {m['column']: m for m in model['measures'] if m.get('aggregation', 'sum') == 'sum'}
-    measures = tuple(dict.fromkeys([*(m for m in MEASURES if m in available), *available]))
+    available, measures = _sum_measures(model)
     period = model['period_column']
     periods = tuple(sorted({json.loads(scope)[period] for scope, in db.execute('SELECT scope FROM mart_scopes').fetchall()}))
     saved, position, database_number = _read_catalog(engine)
@@ -160,7 +191,8 @@ def _options(engine, db, model):
         base = ReportDataset('profit', REPORT_FILENAME, MartRecipe('profit', group_by=GROUPS, columns=GROUPS+MEASURES))
         saved.insert(position, base)
     elif measures:
-        base = ReportDataset('monthly', 'monthly_summary.csv', MartRecipe('monthly', group_by=(period,), columns=(period, measures[0])))
+        shown = monthly_measures(db, model)
+        base = ReportDataset('monthly', 'monthly_summary.csv', MartRecipe('monthly', group_by=(period,), columns=(period, *shown)))
         saved.insert(position, base)
     return ReportOptions(periods, groups, measures, tuple(saved), database_number)
 
@@ -335,7 +367,7 @@ def _save_csv(engine, db, model, options, dataset, start, end, filename, preview
 
 def save_report_csv(engine, preview, filename):
     if not preview.total_rows or not preview.matches:
-        raise ValueError('The report has no rows or its totals failed validation.')
+        raise ValueError('The report has no rows or its totals or keys failed validation.')
     with _session(engine) as (db, model):
         return _save_csv(engine, db, model, _options(engine, db, model), preview.dataset,
                          preview.start, preview.end, filename, preview)

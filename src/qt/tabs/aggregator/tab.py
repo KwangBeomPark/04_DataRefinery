@@ -203,7 +203,7 @@ class AggregatorTab(QWidget):
         top_lay.addWidget(self.combo_encoding)
 
         # Preset Menu Button
-        self.btn_preset = QPushButton("프리셋 ▾")
+        self.btn_preset = QPushButton("프리셋")
         self.menu_preset = QMenu(self)
         self.act_preset_load = self.menu_preset.addAction("불러오기...", self._on_load_preset)
         self.act_preset_save = self.menu_preset.addAction("저장...", self._on_save_preset)

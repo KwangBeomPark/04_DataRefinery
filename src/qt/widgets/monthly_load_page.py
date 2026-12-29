@@ -1,8 +1,9 @@
 """Focused monthly append screen for an existing database."""
 
+from decimal import Decimal
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QPushButton, QStackedLayout, QTableView, QVBoxLayout, QWidget
 
 from src.background_jobs import JobCallbacks
@@ -11,8 +12,10 @@ from src.mart.capacity import ResourcePreflight
 from src.mart.database_view import saved_workspaces
 from src.mart.monthly_load import append_month, preview_month, retry_month_log
 from src.qt.dialogs import confirm_dialog
+from src.qt.error_text import error_text, known_error
 from .database_view_page import _GridModel
 from .empty_state import EmptyState, next_step_text
+from .page_helpers import BusyBar, dropped_csv_problem, dropped_files, fit_contents, set_primary
 from .sql_view import SqlView
 
 
@@ -20,9 +23,13 @@ _TEXT = {
     'db': ('DB 선택', 'Database', 'Baza'),
     'structure': ('DB 구조 보기', 'View database structure', 'Pokaż strukturę bazy'),
     'pick': ('월 자료 CSV 선택', 'Select monthly CSV', 'Wybierz miesięczny CSV'),
-    'help': ('DB와 한 달치 CSV를 선택하세요. 저장된 열·키 설정으로 검사합니다.',
-             'Select a database and a CSV for one month. The saved columns and keys are reused.',
-             'Wybierz bazę i CSV za jeden miesiąc. Użyjemy zapisanych kolumn i kluczy.'),
+    'help': ('DB와 한 달치 CSV를 선택하세요. DB를 만들 때 정한 열 설정으로 검사합니다. CSV를 이 화면에 끌어다 놓아도 됩니다.',
+             'Select a database and a CSV for one month. The column settings chosen for the database are reused. You can also drop the CSV here.',
+             'Wybierz bazę i CSV za jeden miesiąc. Użyjemy ustawień kolumn wybranych dla bazy. Plik CSV można też tu upuścić.'),
+    'drop_one': ('한 번에 CSV 파일 하나만 놓으세요. 달마다 따로 추가합니다.',
+                 'Drop one CSV at a time. Each month is added separately.',
+                 'Upuść jeden plik CSV naraz. Każdy miesiąc dodaje się osobno.'),
+    'drop_csv': ('CSV 또는 TSV 파일을 놓으세요.', 'Drop a CSV or TSV file.', 'Upuść plik CSV lub TSV.'),
     'empty': ('저장된 DB가 없습니다. CSV로 첫 DB를 만들면 여기서 다음 달 자료를 추가할 수 있습니다.',
               'There is no saved database yet. Create one from a CSV, then add later months here.',
               'Nie ma jeszcze zapisanej bazy. Utwórz ją z pliku CSV, a kolejne miesiące dodasz tutaj.'),
@@ -30,38 +37,43 @@ _TEXT = {
                          'This database is no longer in the saved list. Choose another one above.',
                          'Tej bazy nie ma już na liście. Wybierz inną powyżej.'),
     'reading': ('CSV를 검사하고 있습니다…', 'Checking CSV…', 'Sprawdzanie CSV…'),
-    'writing': ('기존 DB를 백업하고 새 월을 적재하고 있습니다…', 'Backing up the database and loading the new month…', 'Tworzenie kopii i import nowego miesiąca…'),
+    'writing': ('기존 DB를 백업하고 새 달 자료를 넣고 있습니다…', 'Backing up the database and adding the new month…', 'Tworzenie kopii i dodawanie nowego miesiąca…'),
     'wait': ('작업이 끝나면 창을 닫을 수 있습니다.', 'You can close the window when the operation finishes.', 'Zamknij okno po zakończeniu zadania.'),
-    'new': ('{month} · CSV {rows:,}행 · 신규 적재 가능', '{month} · {rows:,} CSV rows · Ready to append', '{month} · {rows:,} wierszy CSV · Gotowe do importu'),
-    'duplicate': ('{month} · 같은 내용이 이미 적재되어 있습니다.', '{month} · The same content is already loaded.', '{month} · Te same dane są już w bazie.'),
-    'existing': ('{month} · 이미 다른 자료가 있는 월입니다. 기존 월 정정은 후속 기능입니다.',
-                 '{month} · Different data is already loaded. Correction is planned separately.',
-                 '{month} · Baza zawiera inne dane. Korekta będzie dostępna osobno.'),
-    'columns': ('차원|새 키|관리 분류가 빈 키', 'Dimension|New keys|Keys with missing mappings', 'Wymiar|Nowe klucze|Klucze bez pełnego mapowania'),
-    'totals': ('대사 항목|적재 결과', 'Reconciled item|Loaded result', 'Pozycja uzgodnienia|Wynik importu'),
-    'rows': ('팩트 행 수', 'Fact rows', 'Wiersze faktów'),
-    'unmapped_hint': ('관리 분류가 빈 항목이 있습니다 · {items}',
-                      'Some items have missing mappings · {items}', 'Niektóre elementy nie mają pełnego mapowania · {items}'),
+    'new': ('{month} · CSV {rows:,}행 · 새로 넣을 수 있음', '{month} · {rows:,} CSV rows · Ready to add', '{month} · wiersze CSV: {rows:,} · Można dodać'),
+    'duplicate': ('{month} 자료는 이미 들어 있습니다. 새 달을 추가하려면 그 달의 CSV를 선택하세요.',
+                  '{month} is already in the database. To add a new month, select the CSV for that month.',
+                  '{month} jest już w bazie. Aby dodać nowy miesiąc, wybierz jego plik CSV.'),
+    'existing': ('{month} 자료가 이미 있지만, 그때 넣은 파일과 같은지 확인할 수 없습니다. 이 화면에서는 새 달만 추가할 수 있어 기존 자료는 그대로 두었습니다.',
+                 '{month} is already in the database, but it could not be confirmed that this is the same file. This screen only adds new months, so the existing data was left as it is.',
+                 '{month} jest już w bazie, ale nie można potwierdzić, że to ten sam plik. Ten ekran dodaje tylko nowe miesiące, więc dotychczasowe dane pozostały bez zmian.'),
+    'columns': ('묶음|새 항목|분류가 빈 항목', 'Group|New items|Items without a classification', 'Grupa|Nowe elementy|Elementy bez klasyfikacji'),
+    'totals': ('비교 항목|넣은 결과', 'Compared item|Result', 'Porównywana pozycja|Wynik'),
+    'rows': ('자료 행 수', 'Data rows', 'Wiersze danych'),
+    'unmapped_hint': ('분류가 빈 항목이 있습니다 · {items}',
+                      'Some items have no classification · {items}', 'Niektóre elementy nie mają klasyfikacji · {items}'),
+    'blank_hint': ('빈칸이 있는 숫자 열이 있습니다 · {items}. 이대로 넣으면 이 빈칸이 들어가는 보고서는 CSV로 저장할 수 없습니다. 빈칸이 0이라면 CSV에 0을 채운 뒤 다시 선택하세요.',
+                   'Some numeric columns have blank cells · {items}. If you add them, reports that include these blanks cannot be saved as CSV. If the blanks mean zero, enter 0 in the CSV and select it again.',
+                   'W kolumnach liczbowych są puste komórki · {items}. Po dodaniu nie zapiszesz do CSV raportów, które obejmują te puste komórki. Jeśli puste oznacza zero, wpisz 0 w CSV i wybierz plik ponownie.'),
     'unmapped_item': ('{name} {count:,}개', '{name} {count:,}', '{name} {count:,}'),
-    'unmapped_confirm': ('{notice}\n이 상태로 적재하고 나중에 차원 매핑에서 분류를 정할까요?',
-                         '{notice}\nLoad now and fill in the missing mappings later?',
-                         '{notice}\nZaładować teraz i uzupełnić mapowania później?'),
-    'map_missing': ('미분류 매핑하기', 'Map missing items', 'Uzupełnij mapowanie'),
-    'mappings_changed': ('차원 매핑이 바뀌었습니다. CSV를 다시 선택해 확인하세요.',
-                         'Mappings changed. Select the CSV again to check it.',
-                         'Mapowania się zmieniły. Wybierz CSV ponownie.'),
-    'dimension': ('차원 선택', 'Select a dimension', 'Wybierz wymiar'),
-    'no_fields': ('관리 열 없음', 'No managed fields', 'Brak pól zarządzanych'),
-    'apply': ('백업 후 적재', 'Back up and load', 'Utwórz kopię i załaduj'),
-    'done': ('{month} 적재 완료 · 팩트 {rows:,}행 · 원본 행 수·지표 합계 대사 완료',
-             '{month} loaded · {rows:,} fact rows · Source counts and totals checked',
-             'Zaimportowano {month} · {rows:,} wierszy · Uzgodniono liczby i sumy'),
+    'unmapped_confirm': ('{notice}\n이대로 넣고 나중에 ‘대상별 분류 관리’에서 분류를 정할까요?',
+                         '{notice}\nAdd the data now and classify these items later?',
+                         '{notice}\nDodać dane teraz i uzupełnić klasyfikację później?'),
+    'map_missing': ('빈 분류 채우기', 'Fill in classifications', 'Uzupełnij klasyfikację'),
+    'mappings_changed': ('대상별 분류가 바뀌었습니다. CSV를 다시 선택해 확인하세요.',
+                         'Classifications changed. Select the CSV again to check it.',
+                         'Klasyfikacja się zmieniła. Wybierz CSV ponownie.'),
+    'dimension': ('묶음 선택', 'Select a group', 'Wybierz grupę'),
+    'no_fields': ('분류 열 없음', 'No classification columns', 'Brak kolumn klasyfikacji'),
+    'apply': ('백업 후 자료 넣기', 'Back up and add data', 'Utwórz kopię i dodaj dane'),
+    'done': ('{month} 자료 넣기 완료 · {rows:,}행 · 원본과 행 수·합계 비교 완료',
+             '{month} added · {rows:,} rows · Row counts and totals match the source',
+             'Dodano {month} · wiersze: {rows:,} · Liczba wierszy i sumy zgodne ze źródłem'),
     'backup': ('백업 폴더 {path}', 'Backup folder {path}', 'Kopia zapasowa {path}'),
-    'close_warning': ('적재를 완료했습니다. 연결 종료 메시지 · {detail} 백업 {path}',
-                      'Data was loaded. Connection close message · {detail} Backup {path}',
-                      'Dane załadowano. Komunikat zamknięcia · {detail} Kopia {path}'),
+    'close_warning': ('자료를 넣었습니다. 연결 종료 메시지 · {detail} 백업 {path}',
+                      'Data was added. Connection close message · {detail} Backup {path}',
+                      'Dane dodano. Komunikat zamknięcia · {detail} Kopia {path}'),
     'retry': ('로그 다시 저장', 'Retry saving log', 'Ponów zapis dziennika'),
-    'pending': ('적재를 완료했습니다. 최종 로그 저장을 다시 시도하세요.', 'Data was loaded. Retry saving the final log.', 'Dane załadowano. Ponów zapis dziennika.'),
+    'pending': ('자료를 넣었습니다. 최종 로그 저장을 다시 시도하세요.', 'Data was added. Retry saving the final log.', 'Dane dodano. Ponów zapis dziennika.'),
     'error': ('오류 · {detail}', 'Error · {detail}', 'Błąd · {detail}'),
 }
 
@@ -78,6 +90,7 @@ class MonthlyLoadPage(QWidget):
         self.busy = False
         self.preview = self.result = None
         self.pending_logs = {}
+        self.setAcceptDrops(True)
         self._list_error = None
         self._status = ('', {})
         content = QWidget()
@@ -90,6 +103,7 @@ class MonthlyLoadPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
         self.db_label, self.databases = QLabel(), QComboBox()
+        fit_contents(self.databases, 300)
         self.structure = QPushButton()
         top.addWidget(self.db_label)
         top.addWidget(self.databases)
@@ -121,13 +135,14 @@ class MonthlyLoadPage(QWidget):
         mapping_actions.addWidget(self.mapping_button)
         layout.addLayout(mapping_actions)
         self.table = QTableView()
-        self.table.setModel(_GridModel(self.table))
+        self.table.setModel(_GridModel(self.table, grouped=True))
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setDefaultSectionSize(180)
         layout.addWidget(self.table, 1)
+        self.busy_bar = BusyBar()
+        layout.addWidget(self.busy_bar)
         footer = QHBoxLayout()
         self.apply, self.retry, self.report = QPushButton(), QPushButton(), QPushButton()
-        self.report.setProperty('primary', 'true')
         footer.addWidget(self.status, 1)
         footer.addWidget(self.retry)
         footer.addWidget(self.apply)
@@ -169,7 +184,7 @@ class MonthlyLoadPage(QWidget):
                 self.databases.setCurrentIndex(-1)
                 self.databases.blockSignals(False)
                 self._select_database()
-            self._set_status('error', detail=str(error))
+            self._set_status('error', detail=error)
             self._list_error = self._status
             return
         self.databases.blockSignals(True)
@@ -206,8 +221,28 @@ class MonthlyLoadPage(QWidget):
 
     def _choose_file(self):
         name, _ = QFileDialog.getOpenFileName(self, self.t('pick'), '', 'CSV (*.csv *.tsv)')
-        if not name:
+        if name:
+            self._check_file(name)
+
+    def dragEnterEvent(self, event):
+        if self.file_button.isEnabled() and self.stack.currentIndex() == 0 and dropped_files(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = dropped_files(event)
+        event.acceptProposedAction()
+        # Work starts after the drop ends, so Explorer is not kept waiting.
+        QTimer.singleShot(0, self, lambda: self._open_dropped(paths))
+
+    def _open_dropped(self, paths):
+        if not self.file_button.isEnabled():
             return
+        if problem := dropped_csv_problem(paths):
+            self._set_status(problem)
+        else:
+            self._check_file(str(paths[0]))
+
+    def _check_file(self, name):
         self.sql_view.clear()
         self.preview = self.result = None
         self.file_label.setText(Path(name).name)
@@ -287,7 +322,7 @@ class MonthlyLoadPage(QWidget):
         sql_stage = 'inspection' if state == 'reading' else 'application'
         if not self.runner.start('mart-monthly-load', self.sql_view.job(work, stage=sql_stage), JobCallbacks(
             on_progress=lambda _p, _s: None, on_success=success,
-            on_error=lambda error: self._set_status('error', detail=str(error)), on_finished=self._finished,
+            on_error=lambda error: self._set_status('error', detail=error), on_finished=self._finished,
         )):
             self._finished()
 
@@ -309,14 +344,20 @@ class MonthlyLoadPage(QWidget):
         else:
             self.summary.clear()
         if result is not None:
-            self.table.model().replace(self.t('totals').split('|'), [(self.t('rows'), result['rows']), *result['controls']['sums'].items()])
+            self.table.model().replace(self.t('totals').split('|'), [
+                (self.t('rows'), result['rows']),
+                *((name, Decimal(value) if value is not None else None) for name, value in result['controls']['sums'].items()),
+            ])
         else:
             self.table.model().replace(self.t('columns').split('|'), [
                 (row['name'], row['new'], self.t('no_fields') if row['unmapped'] is None else row['unmapped'])
                 for row in preview['dimensions']
             ] if preview else [])
         key, values = self._status
+        if key == 'error':
+            values = {'detail': error_text(self.language, values['detail'])}
         self.status.setText(self.t(key).format(**values) if key else '')
+        self.status.setToolTip(str(self._status[1]['detail']) if key == 'error' and known_error(self.language, self._status[1]['detail']) else '')
         # A failed folder read is not an empty list, so its message stays visible.
         self.stack.setCurrentIndex(1 if self.databases.count() == 0 and key != 'error' else 0)
         self.report.setVisible(result is not None)
@@ -324,8 +365,13 @@ class MonthlyLoadPage(QWidget):
         ready = not self.busy and self.databases.currentData() is not None
         missing = self._unmapped_dimensions()
         show_hint = bool(missing and (result is not None or preview['state'] in ('new', 'duplicate')))
-        self.mapping_hint.setText(self._mapping_notice(missing) if show_hint else '')
-        self.mapping_hint.setVisible(show_hint)
+        blanks = preview['blank_measures'] if preview and preview['state'] == 'new' and result is None else ()
+        hints = [self._mapping_notice(missing)] if show_hint else []
+        if blanks:
+            hints.append(self.t('blank_hint').format(items=', '.join(
+                self.t('unmapped_item').format(name=name, count=count) for name, count in blanks)))
+        self.mapping_hint.setText('\n'.join(hints))
+        self.mapping_hint.setVisible(bool(hints))
         show_mapping = bool(show_hint and (result is not None or preview['state'] == 'duplicate'))
         self.mapping_button.setVisible(show_mapping)
         self.mapping_button.setEnabled(ready and show_mapping)
@@ -339,3 +385,8 @@ class MonthlyLoadPage(QWidget):
         self.apply.setEnabled(ready and apply)
         self.retry.setVisible(retry)
         self.retry.setEnabled(ready and retry)
+        self.busy_bar.setVisible(self.busy)
+        # One filled button: the step that moves this month forward.
+        current = self.retry if retry else self.report if result is not None else self.apply if apply else self.file_button
+        for button in (self.file_button, self.apply, self.retry, self.report):
+            set_primary(button, button is current)

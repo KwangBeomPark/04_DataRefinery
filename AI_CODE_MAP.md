@@ -78,12 +78,14 @@ flowchart TD
 | `src/sample_data.py` | 테스트 및 시연용 DWH 샘플 원천 데이터(마스터 2종, P&L, 재고, 가격) 합성 생성 | 실데이터 보존 가드 준수, 기본 경로는 `UserSetting` DWH 설정 경로 |
 | `src/qt/main_window.py` | 업무 메뉴·보조 도구·언어·시작 시 백그라운드 업데이트 확인 | 업무 엔진과 화면 책임 분리, 24시간 주기 확인·원클릭 업데이트 배지·자동 확인 토글 제공 |
 | `src/qt/widgets/start_page.py`, `src/qt/widgets/empty_state.py` | 앱 시작 화면(예제·내 CSV·기존 DB 이어서)과 DB 없는 화면의 `첫 CSV로 시작` 안내 | 화면 이동은 신호로 `main_window.py`에 맡긴다. 폴더 읽기 실패를 빈 목록으로 표시하지 않는다 |
+| `src/qt/widgets/page_helpers.py` | 업무 화면이 함께 쓰는 진행 막대, 강조 버튼 하나 고르기, 선택 상자 폭, 긴 열 이름 줄바꿈, 끌어다 놓은 파일 확인 | 화면마다 따로 만들지 않는다. 강조 버튼은 한 화면에 하나만 둔다 |
+| `src/qt/error_text.py` | 엔진 오류 중 자주 나오는 것을 화면 언어의 해결 안내로 바꾼다 | 오류 문구를 열쇠로 쓰므로 `src/mart`의 문구를 바꾸면 함께 바꾼다(시험이 확인). 모르는 오류는 원문을 그대로 보여준다 |
 | `src/mart/practice.py`, `src/qt/widgets/practice_dialog.py` | 지어낸 자료로 만드는 연습용 DB와 예제 창 | 실제 DB 폴더를 쓰지 않는다. 창이 만든 임시 폴더만 작업이 끝난 뒤 삭제하고, 공유 기능은 숨긴다 |
-| `src/qt/widgets/new_database_page.py`, `src/mart/new_database.py` | 새 작업공간의 CSV 용도 분류, Unique팩트 행, 차원에 열 묶기, Natural Key 지정, 가로형 지표, 초안, 전체 검증 및 첫 적재 | 임시 DuckDB에서 전체 대사한 후 새 공간으로 이동. 기존 `MartModel`·`model.json`·DuckDB 메타데이터를 공유하므로 다음 적재와 호환 |
-| `src/qt/widgets/database_view_page.py`, `src/mart/database_view.py` | 첫 적재 완료 및 월 자료에서 여는 `DB 구조 보기`, 차원 매핑에서 선택한 차원의 전체 행을 여는 `차원 전체 데이터 보기` | 기존 작업공간을 읽기 전용으로 조회. 기간·키·지표 열 조건과 페이지, 기록된 행 수·지표 합계 및 미기록 범위 행 검사. 차원 조회에 빈 관리 분류가 있으면 해당 작업공간·차원 매핑으로 연결 |
-| `src/qt/widgets/dimension_mapping_page.py`, `src/mart/dimension_excel.py` | 번호가 붙은 `3. 차원 매핑 관리`의 Excel 내보내기·미리보기·백업 후 반영 | 작업공간 잠금 안에서 영향·리비전·파일 해시를 확인하고, DB 사본과 로그를 보존한 뒤 관리 열과 값을 반영 |
+| `src/qt/widgets/new_database_page.py`, `src/mart/new_database.py` | 새 작업공간의 CSV 용도 분류, 한 행을 구분하는 열, 대상별 묶음(차원), 대상을 구분하는 열(Natural Key), 숫자 열(가로형 지표), 초안, 전체 검증 및 첫 자료 넣기. 화면에는 쉬운 말을 쓰고 코드의 이름은 `dimension`·`fact`·`measure` 그대로 둔다 | 임시 DuckDB에서 전체 대사한 후 새 공간으로 이동. 기존 `MartModel`·`model.json`·DuckDB 메타데이터를 공유하므로 다음 적재와 호환 |
+| `src/qt/widgets/database_view_page.py`, `src/mart/database_view.py` | 첫 자료 넣기 완료 및 월 자료에서 여는 `DB 구조 보기`, 3번 화면에서 선택한 묶음의 전체 행을 여는 `묶음 전체 자료 보기` | 기존 작업공간을 읽기 전용으로 조회. 기간·키·지표 열 조건과 페이지, 기록된 행 수·지표 합계 및 미기록 범위 행 검사. 차원 조회에 빈 관리 분류가 있으면 해당 작업공간·차원 매핑으로 연결 |
+| `src/qt/widgets/dimension_mapping_page.py`, `src/mart/dimension_excel.py` | 번호가 붙은 `3. 대상별 분류 관리`의 Excel 내보내기·미리보기·백업 후 반영 | 작업공간 잠금 안에서 영향·리비전·파일 해시를 확인하고, DB 사본과 로그를 보존한 뒤 관리 열과 값을 반영 |
 | `src/qt/widgets/monthly_load_page.py`, `src/mart/monthly_load.py`, `src/mart/update_backup.py` | `2. 월 자료 추가`의 신규 월 CSV 검사와 누적 적재 | 저장 모델 기준으로 한 달치 파일을 검사하고, 이미 적재한 월은 변경하지 않는다. 작업공간 잠금 안에서 백업 검증 후 적재하며 변경 전후 기록을 남긴다. 입력에 미분류가 있으면 백업 전에 확인하고 적재 후 해당 차원 매핑으로 연결 |
-| `src/qt/widgets/customer_report_page.py`, `src/mart/customer_report.py` | `4. 보고서 뽑기`의 26열 템플릿, 차원·팩트 열과 선택 필터 편집, 저장한 데이터셋의 순차 실행 | 정의는 작업공간 `report_catalog.json`에서 관리. DuckDB를 읽기 전용으로 조회하고 검산 후 로컬 새 CSV에 저장. 백업에 카탈로그 포함 |
+| `src/qt/widgets/customer_report_page.py`, `src/mart/customer_report.py` | `4. 보고서 뽑기`의 26열 템플릿, 차원·팩트 열과 선택 필터 편집, 저장한 데이터셋의 순차 실행 | 정의는 작업공간 `report_catalog.json`에서 관리. DuckDB를 읽기 전용으로 조회하고 검산 후 로컬 새 CSV에 저장. 백업에 카탈로그 포함. 기본 월별 집계의 열은 새 DB를 만들 때 `mart_meta`의 `monthly_measures`에 한 번 기록하며, 기록이 없는 DB는 첫 지표 하나만 유지 |
 | `src/qt/jobs.py`, `src/background_jobs.py` | Qt 타이머 연동·백그라운드 실행·콜백 | UI 갱신은 UI 스레드에서 수행 |
 | `src/qt/widgets/sql_view.py`, `src/mart/sql_activity.py` | 1~4번 화면의 주요 SQL 설명·보기·복사 | 호출 지점에서 선택한 문장만 현재 작업 범위에서 수집. 바인딩 값을 저장하지 않으며 예정 SQL은 실사용 템플릿에서 생성 |
 | `src/qt/widgets/team_share_page.py`, `src/mart/team_share.py` | 4번의 검산 CSV 준비와 5번 공유 폴더 배포·메일 초안 | DB별 로컬 준비 목록, 대상 폴더 잠금, 기존 공유본 백업, 교체 전후 파일 해시 확인 |

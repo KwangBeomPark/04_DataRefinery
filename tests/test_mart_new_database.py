@@ -8,10 +8,12 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+from src.mart.customer_report import preview_report, report_options, save_report_csv
 from src.mart.capacity import Measurement, ResourcePreflight
 from src.mart.engine import DuplicateFactRowError, MartEngine, MeasurePrecisionError
 from src.mart.mapping import AccountMappingEntry
 from src.mart.model import Dimension, MartModel, Measure, model_from_dict
+from src.mart.monthly_load import append_month, preview_month
 from src.mart.new_database import prepare_new_database, sample_csv
 from src.mart.recipes import MartRecipe
 from src.mart.storage import WorkspaceStore
@@ -59,6 +61,66 @@ class NewDatabaseTests(unittest.TestCase):
         engine.load_snapshot(restored, [self.source], {'period': '2026-02'}, [self.source.name], complete=True)
         self.assertEqual(len(engine.catalog()['scopes']), 2)
         self.assertTrue(engine.reconcile()['matches'])
+
+    def monthly_summary(self, measures, rows, mappings=()):
+        """Create a database with these measures and return its built-in monthly summary."""
+        self.model = replace(self.model, measures=tuple(Measure(name, name) for name in measures))
+        with self.source.open('w', encoding='utf-8-sig', newline='') as out:
+            writer = csv.writer(out, delimiter=';')
+            writer.writerow(['period', 'invoice', 'customer', 'name', *measures])
+            writer.writerows(rows)
+        with prepare_new_database(self.registry, 'summary', self.model, self.source, preflight=self.preflight,
+                                  expected_source_hash=sample_csv(self.source, delimiter=';')['source_hash'],
+                                  account_mappings=mappings) as pending:
+            engine = MartEngine(WorkspaceStore(pending.publish()), preflight=self.preflight)
+        return engine, report_options(engine).datasets[0]
+
+    def test_a_new_database_summarises_every_complete_measure(self):
+        engine, summary = self.monthly_summary(
+            ('quantity', 'subtotal', 'sales', 'cost', 'rebate'),
+            [['2026-01', '1', '001', 'a', '1', '9', '10.50', '4', ''],
+             ['2026-01', '2', '001', 'a', '2', '9', '20.25', '5', '3']],
+            (AccountMappingEntry('subtotal', measure_type='subtotal_excluded'),))
+        # A single blank rebate would empty the month's total and block saving the whole file.
+        self.assertEqual((summary.id, summary.recipe.columns), ('monthly', ('period', 'quantity', 'sales', 'cost')))
+        preview = preview_report(engine, '2026-01', '2026-01', summary)
+        self.assertTrue(preview.matches)
+        self.assertEqual(preview.rows, (('2026-01', Decimal('3.00'), Decimal('30.75'), Decimal('9.00')),))
+        saved = save_report_csv(engine, preview, self.root / 'monthly.csv')
+        self.assertEqual(saved.read_text(encoding='utf-8-sig').splitlines()[0], 'period,quantity,sales,cost')
+
+    def test_the_summary_columns_stay_fixed_and_older_databases_keep_one(self):
+        import duckdb
+        engine, summary = self.monthly_summary(('sales', 'cost'), [['2026-01', '1', '001', 'a', '10', '4']])
+        with self.source.open('w', encoding='utf-8-sig', newline='') as out:
+            csv.writer(out, delimiter=';').writerows(
+                [['period', 'invoice', 'customer', 'name', 'sales', 'cost'], ['2026-02', '2', '001', 'a', '20', '']])
+        engine.load_snapshot(self.model, [self.source], {'period': '2026-02'}, [self.source.name], complete=True)
+        self.assertEqual(report_options(engine).datasets[0], summary)
+        with duckdb.connect(str(engine.workspace.database)) as db:
+            db.execute("DELETE FROM mart_meta WHERE key='monthly_measures'")
+        self.assertEqual(report_options(engine).datasets[0].recipe.columns, ('period', 'sales'))
+
+    def test_a_database_with_blanks_everywhere_never_summarises_a_subtotal(self):
+        _, summary = self.monthly_summary(('subtotal', 'sales', 'cost'), [['2026-01', '1', '001', 'a', '9', '', '']],
+                                          iter([AccountMappingEntry('subtotal', measure_type='subtotal_excluded')]))
+        self.assertEqual(summary.recipe.columns, ('period', 'sales'))
+
+    def test_blanks_in_a_later_month_are_reported_before_loading(self):
+        engine, summary = self.monthly_summary(
+            ('sales', 'cost', 'rebate'), [['2026-01', '1', '001', 'a', '10', '4', '']])
+        february = self.root / 'february.csv'
+        with february.open('w', encoding='utf-8-sig', newline='') as out:
+            csv.writer(out, delimiter=';').writerows(
+                [['period', 'invoice', 'customer', 'name', 'sales', 'cost', 'rebate'],
+                 ['2026-02', '2', '001', 'a', '20', '', ''], ['2026-02', '3', '001', 'a', '5', '1', '']])
+        approval = preview_month(engine, february)
+        # The rebate was never in the summary, so only the cost would block saving it.
+        self.assertEqual(approval['blank_measures'], [('cost', 1)])
+        append_month(engine, approval)
+        self.assertEqual(report_options(engine).datasets[0], summary)
+        self.assertFalse(preview_report(engine, '2026-01', '2026-02', summary).matches)
+        self.assertTrue(preview_report(engine, '2026-01', '2026-01', summary).matches)
 
     def test_late_invalid_scope_no_visible_workspace_or_stage(self):
         for rows in ([['2026-01', '1', '1', 'a', '1'], ['', '2', '2', 'b', '2']],

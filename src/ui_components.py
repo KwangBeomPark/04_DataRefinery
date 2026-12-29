@@ -20,7 +20,7 @@ PALETTE = {
     # Ink
     "navy": "#0F2A38",  # card and section titles
     "text": "#233A4A",
-    "muted": "#6B8095",
+    "muted": "#5A6F83",
     # Lines
     "border": "#E1E8F0",
     "border_strong": "#C7D3E0",

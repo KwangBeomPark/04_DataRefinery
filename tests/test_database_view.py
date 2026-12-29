@@ -262,7 +262,7 @@ class DatabaseViewTests(unittest.TestCase):
 
         page.open_existing()
         wait_for_query()
-        self.assertIn('미분류 2개', page.summary.text())
+        self.assertIn('분류가 빈 항목 2개', page.summary.text())
         path = self.root / 'customer.xlsx'
         module = 'src.qt.widgets.dimension_mapping_page'
         with patch(f'{module}.QFileDialog.getSaveFileName', return_value=(str(path), 'Excel')):
@@ -288,7 +288,7 @@ class DatabaseViewTests(unittest.TestCase):
         with patch(f'{module}.QFileDialog.getOpenFileName', return_value=(str(path), 'Excel')):
             page.load.click()
             wait_for_query()
-        self.assertIn(f'팩트 {PAGE_SIZE + 1}행', page.impact.text())
+        self.assertIn(f'자료 {PAGE_SIZE + 1}행', page.impact.text())
         planned = tuple(page.sql_view.planned())
         self.assertEqual({item.purpose for item in planned}, {'mapping_field', 'mapping_remove', 'mapping_save'})
         self.assertEqual({item.purpose for item in page.sql_view.statements}, {'mapping_read'})
@@ -380,7 +380,7 @@ class DatabaseViewTests(unittest.TestCase):
         self.assertIs(page.approval, approval)
         self.assertFalse(page.databases.isEnabled())
         self.assertTrue(page.cancel.isEnabled())
-        self.assertIn('미분류 1개', page.summary.text())
+        self.assertIn('분류가 빈 항목 1개', page.summary.text())
         self.assertEqual(self.browser.page('dim_customer', search='retail')['rows'][0][-1], 'Retail updated')
         count = len(list((self.store.root / 'backups').iterdir()))
         backup = Path(page._pending_log['backup'])
@@ -418,7 +418,7 @@ class DatabaseViewTests(unittest.TestCase):
         with duckdb.connect(str(backup / 'mart.duckdb'), read_only=True) as db:
             self.assertEqual(db.execute("SELECT value FROM mart_meta WHERE key='revision'").fetchone()[0], '2')
             self.assertEqual(db.execute('SELECT count(*) FROM fact_sales').fetchone()[0], PAGE_SIZE + 2)
-        self.assertIn('미분류 1개', page.summary.text())
+        self.assertIn('분류가 빈 항목 1개', page.summary.text())
         self.assertEqual(self.browser.page('dim_customer', search='retail')['rows'][0][-1], 'Retail updated')
 
     def test_backup_import_keeps_commit_result_on_close_error_and_replays_receipt(self):

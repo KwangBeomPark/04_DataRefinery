@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
 
 from src.mart.engine import MartEngine
@@ -152,7 +153,7 @@ class NewDatabasePageTests(unittest.TestCase):
         self.assertEqual(restored._model(), page._model())
         page.next.click()
         self.assertEqual(page.step, REVIEW)
-        self.assertEqual(page.sql_view.text(), 'SQL 보기')
+        self.assertEqual((page.sql_view.text(), page.sql_view.view.text()), ('더보기', 'SQL 보기'))
         planned = tuple(page._planned_sql())
         self.assertTrue(any('PRIMARY KEY(scope,row_key)' in item.sql for item in planned))
         self.assertFalse(page.sql_view.statements)
@@ -167,11 +168,13 @@ class NewDatabasePageTests(unittest.TestCase):
         self.assertTrue(set(planned) <= page.sql_view.statements.keys())
         self.assertEqual(page.sql_view.stage, 'first_check')
         self.assertIn('fact_load', {item.purpose for item in page.sql_view.statements})
-        self.assertIn("첫 적재 가능", page.progress.text())
+        self.assertIn("첫 자료 넣기 가능", page.progress.text())
         self.assertFalse((self.root / "월간 수익성").exists())
         self.assertTrue(page.pending.reconcile["matches"])
         self.assertIn("sk", page.pending.tables["dim_Model"][0])
-        page.table_choice.setCurrentIndex(page.table_choice.findData("totals"))
+        # The comparison with the source opens by itself, before the first load.
+        self.assertEqual(page.table_choice.currentData(), "totals")
+        self.assertIn("행 수와 합계가 원본과 같습니다", page.help.text())
         self.assertEqual(page.table.rowCount(), 4)
         self.assertEqual(page.table.item(1, 1).text(), "sales (USD)")
         self.assertEqual(page.table.item(1, 2).text(), "1800.75")
@@ -180,7 +183,14 @@ class NewDatabasePageTests(unittest.TestCase):
         self.wait()
         self.assertIsNotNone(page.result, page.status.toolTip())
         self.assertTrue(set(planned) <= page.sql_view.statements.keys())
-        self.assertIn("첫 적재 완료", page.progress.text())
+        self.assertIn("첫 자료 넣기 완료", page.progress.text())
+        self.assertEqual(page.status.text(), "이 PC에 저장했습니다")
+        page.resize(1100, 650)
+        self.app.processEvents()
+        self.assertEqual(page.status.toolTip(), str(self.root / "월간 수익성"))
+        page.apply_language("en")
+        self.assertEqual(page.status.text(), "Saved on this PC")
+        page.apply_language("ko")
         store = WorkspaceStore(self.root / "월간 수익성")
         selected = []
         page.structure_requested.connect(selected.append)
@@ -265,7 +275,7 @@ class NewDatabasePageTests(unittest.TestCase):
         page = self.page
         self.assign("clear", ["cost"])
         self.assertFalse(page.next.isEnabled())
-        self.assertIn("팩트 값 2/3열 설정", page.progress.text())
+        self.assertIn("숫자 열 2/3개 설정", page.progress.text())
         page.next.click()
         self.assertEqual(page.step, FACT)
         page.unassigned.click()
@@ -334,7 +344,7 @@ class NewDatabasePageTests(unittest.TestCase):
         self.assign("group_dimension", ["customer", "ship_to"], "Customer")
         self.assign("group_dimension", ["model", "category"], "Model")
         self.assertFalse(page.next.isEnabled())
-        self.assertIn("같은 적재 기간에 동일 조합 1개", page.progress.text())
+        self.assertIn("같은 기간에 동일 조합 1개", page.progress.text())
         page.grain_duplicate_rows.click()
         self.assertEqual(page.step, GRAIN)
         self.assertTrue(page.table.isRowHidden(2))
@@ -594,7 +604,7 @@ class NewDatabasePageTests(unittest.TestCase):
         self.assertEqual(page.source_header.checked_sections, {0, 1, 3})
         self.assertEqual(page.row_keys, ())
         page.set_key.click()
-        self.assertTrue(page.grain.toolTip().startswith("Unique팩트 행 : "))
+        self.assertTrue(page.grain.toolTip().startswith("한 행을 구분하는 열 : "))
         self.assertIn("표본 2행 · 중복 조합 1개", page.grain_check.text())
 
         self.click_header("ship_to")
@@ -604,7 +614,7 @@ class NewDatabasePageTests(unittest.TestCase):
         self.click_header("category")
         self.assertEqual(page.source_header.checked_sections, {0, 1, 2, 3, 4})
         self.assertFalse(page.next.isEnabled())
-        self.assertIn("Unique팩트 행 기준 확정", page.progress.text())
+        self.assertIn("한 행을 구분하는 열 확정", page.progress.text())
         page.next.click()
         self.assertEqual(page.step, GRAIN)
         page.save.click()
@@ -613,17 +623,17 @@ class NewDatabasePageTests(unittest.TestCase):
         page.next.click()
         self.assertEqual(page.step, DIMENSIONS)
         self.assertFalse(page.next.isEnabled())
-        self.assertIn("적재 기간 지정", page.progress.text())
+        self.assertIn("기간 열 지정", page.progress.text())
         page.next.click()
         self.assertEqual(page.role.currentData(), "period")
-        self.assertIn("이미 적재한 기간", page.help.text())
-        self.assertIn("첫 적재를 진행할 수 없습니다", page.help.text())
+        self.assertIn("이미 넣은 달", page.help.text())
+        self.assertIn("기간을 지정해야 다음 단계로", page.help.text())
         self.assertEqual(page._model().period_column, "")
         self.assign("period", ["category"])
         self.assertEqual(page._model().period_column, "")
         self.assign("period", ["month"])
         self.assertEqual(page._model().period_column, "month")
-        self.assertIn("적재 기간", page.table.horizontalHeaderItem(0).text())
+        self.assertIn("기간 열", page.table.horizontalHeaderItem(0).text())
         self.assertEqual(page.table.item(0, 0).background().color().name(), "#fff0ca")
         self.assign("period", ["model"])
         self.assertEqual(page.table.item(0, 3).background().color().name(), "#fff0ca")
@@ -664,28 +674,30 @@ class NewDatabasePageTests(unittest.TestCase):
         page.open_source(self.source)
         self.wait()
         self.suggest_and_confirm_classification()
-        self.assertIn("조합으로 팩트 한 행을 구분", page.help.text())
+        self.assertIn("값 조합으로 원본의 각 행을 구분", page.help.text())
         for column in ("month", "model", "bill_to", "ship_to"):
             self.click_header(column)
         page.set_key.click()
         page.next.click()
         page.next.click()
-        self.assertIn("첫 적재를 진행할 수 없습니다", page.help.text())
+        self.assertIn("기간을 지정해야 다음 단계로", page.help.text())
 
         self.assign("period", ["month"])
-        self.assertIn("차원 테이블에 묶기", page.help.text())
+        self.assertEqual(page.role.currentData(), "group_dimension")
+        self.assertIn("month", page.status.toolTip())
+        self.assertIn("한데 묶습니다", page.help.text())
         self.assign("group_dimension", ["model", "product_level", "division"], "Model")
         self.assertEqual(page.dimensions["Model"].key_columns, ())
         self.assertTrue(page.table.isColumnHidden(page.columns.index("division")))
         self.assign("group_dimension", ["bill_to", "ship_to", "bill_to_name", "ship_to_name"], "Customer and ship-to")
         page.next.click()
         self.assertEqual(page.step, NATURAL_KEYS)
-        self.assertIn("자동 생성", page.internal_id.text())
+        self.assertIn("자동으로 만들어집니다", page.internal_id.text())
         self.assertFalse(page.next.isEnabled())
         page.next.click()
         self.assertEqual(page.step, NATURAL_KEYS)
         self.confirm_natural("Model", "model")
-        self.assertIn("차원 1/2개 확인", page.progress.text())
+        self.assertIn("묶음 1/2개 확인", page.progress.text())
         self.confirm_natural("Customer and ship-to", "bill_to", "ship_to")
         self.assertTrue(page.next.isEnabled())
         dimension = page.dimensions["Model"]
@@ -697,7 +709,7 @@ class NewDatabasePageTests(unittest.TestCase):
 
         for language in ("en", "pl"):
             page.apply_language(language)
-            self.assertIn("Model Suffix", page.help.text())
+            self.assertIn({"en": "model code", "pl": "kod modelu"}[language], page.help.text())
 
     def test_old_draft_group_reopens_for_natural_key_confirmation(self):
         self.build_model_in_ui()
@@ -737,12 +749,12 @@ class NewDatabasePageTests(unittest.TestCase):
         page.previous.click()
         page.key_dimension.setCurrentIndex(page.key_dimension.findData("Customer"))
         self.click_header("ship_to")
-        self.assertIn("속성 충돌 1개", page.key_sample.text())
+        self.assertIn("설명 열의 값 충돌 1개", page.key_sample.text())
         self.assertTrue(page.key_issue.isVisible())
         self.assertFalse(page.confirm_natural.isEnabled())
         page.key_issue.click()
         self.assertIn("2 · ship_to", page.status.toolTip())
-        self.assertIn("키 후보", page.table.horizontalHeaderItem(page.columns.index("customer")).text())
+        self.assertIn("구분하는 열 후보", page.table.horizontalHeaderItem(page.columns.index("customer")).text())
         page.next.click()
         self.assertEqual(page.step, NATURAL_KEYS)
         self.click_header("ship_to")
@@ -780,8 +792,8 @@ class NewDatabasePageTests(unittest.TestCase):
         page.previous.click()
         page.overview_button.click()
         sections = [page.overview_tree.topLevelItem(i) for i in range(page.overview_tree.topLevelItemCount())]
-        self.assertTrue(any("Model · 키 확인 완료" in item.text(0) for item in sections))
-        self.assertIn("팩트 후보 3열", sections[-1].text(0))
+        self.assertTrue(any("Model · 구분하는 열 확정됨" in item.text(0) for item in sections))
+        self.assertIn("숫자 열 3개", sections[-1].text(0))
         self.assertEqual(sections[-1].childCount(), 0)
         self.assertTrue(all(item.child(i).text(0) != "cost" for item in sections for i in range(item.childCount())))
         page.next.click()
@@ -794,7 +806,7 @@ class NewDatabasePageTests(unittest.TestCase):
         tree = page.overview_tree
         assigned, unassigned = (tree.topLevelItem(i) for i in range(2))
         self.assertEqual([group.childCount() for group in (assigned, unassigned)], [2, 1])
-        self.assertIn("sales\n팩트 값 (USD)", [assigned.child(i).text(0) for i in range(2)])
+        self.assertIn("sales\n숫자 열 (USD)", [assigned.child(i).text(0) for i in range(2)])
         self.assertEqual(unassigned.child(0).text(0), "cost")
         self.assertEqual(page._unassigned(), ["cost"])
         assigned.setExpanded(True)
@@ -827,7 +839,7 @@ class NewDatabasePageTests(unittest.TestCase):
         self.assertEqual(page.step, REVIEW)
         self.assertEqual(page.table_choice.currentData(), "design")
         self.assertIsNone(page.source_header.checked_sections)
-        self.assertIn("소계·대사", [page.table.item(i, 0).text() for i in range(page.table.rowCount())])
+        self.assertIn("소계 (합계 비교용)", [page.table.item(i, 0).text() for i in range(page.table.rowCount())])
         page.next.click()
         self.wait()
         self.assertIsNotNone(page.pending, page.status.toolTip())
@@ -916,3 +928,164 @@ class NewDatabasePageTests(unittest.TestCase):
         self.assertEqual(self.page.dimensions["Customer"].attributes, ("category",))
         self.assertEqual(self.page.dimensions["Model"].attributes, ())
         self.assertEqual(self.page.confirmed_keys, set())
+
+    def test_unusable_names_are_explained_before_any_column_work(self):
+        page = self.page
+        page.open_source(self.source)
+        self.wait()
+        (self.root / "Taken").mkdir(parents=True)
+        for name, reason in (("매출/2026", "문자는 쓸 수 없습니다"), ("CON", "Windows"), ("Sales.", "마침표"),
+                             ("taken" if os.name == "nt" else "Taken", "이미 있습니다"), ("", "DB 이름 입력")):
+            with self.subTest(name=name):
+                page.name.setText(name)
+                self.assertIn(reason, page.progress.text())
+                self.assertFalse(page.next.isEnabled())
+        page.name.setText("Sales 2026")
+        self.assertTrue(page.next.isEnabled())
+        page.next.click()
+        page.suggest_purposes.click()
+        self.assertTrue(page.next.isEnabled())
+        page.name.setText("Taken")
+        self.assertFalse(page.next.isEnabled())
+        self.assertIn("이미 있습니다", page.progress.text())
+
+    def test_missing_currency_is_explained_beside_the_field(self):
+        self.build_model_in_ui()
+        page = self.page
+        self.select("sales")
+        page.unit.setCurrentIndex(page.unit.findData("unit_value"))
+        for text, usable in (("", False), ("$", False), ("원화", False), ("usd", True), ("PLN", True)):
+            with self.subTest(text=text):
+                page.currency.setText(text)
+                self.assertEqual(page.apply.isEnabled(), usable)
+                self.assertEqual(page.currency_error.isVisible(), not usable)
+        page.currency.setText("EU")
+        for language, size in (("ko", (1280, 640)), ("ko", (820, 570)), ("pl", (820, 570)), ("en", (820, 570))):
+            page.apply_language(language)
+            page.resize(*size)
+            self.app.processEvents()
+            for widget in (page.help, page.currency, page.currency_error, page.fact_summary, page.apply):
+                needed = (widget.heightForWidth(widget.width()) if widget.hasHeightForWidth()
+                          else widget.minimumSizeHint().height())
+                self.assertGreaterEqual(widget.height(), needed, (size, widget.text()))
+            # Without system fonts the text can be wider than the panel may become.
+            self.assertTrue(page.side.width() <= page.side_scroll.viewport().width()
+                            or page.side_scroll.width() == page.side_scroll.maximumWidth(), language)
+        page.apply_language("ko")
+        page.currency.clear()
+        page.unit.setCurrentIndex(page.unit.findData("unit_quantity"))
+        self.assertTrue(page.apply.isEnabled())
+        self.assertFalse(page.currency_error.isVisible())
+        self.assertFalse(page.currency_label.isVisible())
+
+    def test_confirming_a_key_moves_to_the_next_unconfirmed_dimension(self):
+        self.build_model_in_ui()
+        page = self.page
+        page.previous.click()
+        self.assertEqual(page.step, NATURAL_KEYS)
+        page.confirmed_keys.clear()
+        self.confirm_natural("Model", "model")
+        self.assertEqual(page.key_dimension.currentData(), "Customer")
+        self.assertIn("Model 확정", page.status.toolTip())
+        self.assertNotIn("Customer", page.confirmed_keys)
+        self.confirm_natural("Customer", "customer", "ship_to")
+        self.assertEqual(page.key_dimension.currentData(), "Customer")
+        self.assertTrue(page.next.isEnabled())
+
+    def test_columns_can_be_checked_from_the_keyboard(self):
+        page = self.page
+        page.open_source(self.source)
+        self.wait()
+        self.suggest_and_confirm_classification()
+        page.activateWindow()
+        page.table.setFocus()
+        self.app.processEvents()
+        self.assertEqual(page.table.currentColumn(), 0)
+        QTest.keyClick(page.table, Qt.Key.Key_Space)
+        QTest.keyClick(page.table, Qt.Key.Key_Right)
+        QTest.keyClick(page.table, Qt.Key.Key_Space)
+        self.assertEqual(page._checked_grain, {"month", "customer"})
+        QTest.keyClick(page.table, Qt.Key.Key_Space)
+        self.assertEqual(page._checked_grain, {"month"})
+        # Fact columns are hidden in this step, so the keyboard cannot reach them.
+        for _ in range(12):
+            QTest.keyClick(page.table, Qt.Key.Key_Right)
+        QTest.keyClick(page.table, Qt.Key.Key_Space)
+        self.assertEqual(page._checked_grain, {"month", "category"})
+        page.table.setCurrentCell(0, page.columns.index("sales"))
+        QTest.keyClick(page.table, Qt.Key.Key_Space)
+        # The first key only moves to a visible column.
+        self.assertEqual(page._checked_grain, {"month", "category"})
+        self.assertFalse(page.table.isColumnHidden(page.table.currentColumn()))
+        # A header click and a jump also move the keyboard, so Space acts on the column just used.
+        self.click_header("model")
+        self.assertIn("model", page._checked_grain)
+        QTest.keyClick(page.table, Qt.Key.Key_Space)
+        self.assertNotIn("model", page._checked_grain)
+        page._jump("customer")
+        self.assertEqual(page.table.currentColumn(), page.columns.index("customer"))
+
+    def drop(self, *paths):
+        data = QMimeData()
+        data.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
+        event = QDropEvent(QPointF(5, 5), Qt.DropAction.CopyAction, data, Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier)
+        self.page.dropEvent(event)
+        self.app.processEvents()
+        self.wait()
+
+    def test_a_daily_period_warns_before_the_database_is_built(self):
+        self.make_source(self.source, "2026-01-15")
+        self.build_model_in_ui()
+        page = self.page
+        page.previous.click()
+        page.previous.click()
+        self.assertEqual(page.step, DIMENSIONS)
+        self.assertIn("날짜별 자료입니다", page.period_label.text())
+        page.apply_language("en")
+        self.assertIn("single days", page.period_label.text())
+        while page.step < REVIEW:
+            page.next.click()
+        self.assertIn("single days", page.help.text())
+        for _ in range(2):
+            page.next.click()
+            self.wait()
+        self.assertIsNotNone(page.result, page.status.toolTip())
+        self.assertFalse(page.add_month.isEnabled())
+        self.assertIn("single days", page.add_month.toolTip())
+
+    def test_a_monthly_period_has_no_daily_warning(self):
+        self.build_model_in_ui()
+        self.assertNotIn("날짜별", self.page.period_label.text())
+        self.assertEqual(self.page.add_month.toolTip(), "")
+
+    def test_a_dropped_csv_takes_the_same_path_as_the_button(self):
+        page = self.page
+        # Explorer drops land on the child under the pointer; it must pass them on to the page.
+        data = QMimeData()
+        data.setUrls([QUrl.fromLocalFile(str(self.source))])
+        for child in (page.name, page.table.viewport(), page.side):
+            event = QDragEnterEvent(QPoint(5, 5), Qt.DropAction.CopyAction, data, Qt.MouseButton.LeftButton,
+                                    Qt.KeyboardModifier.NoModifier)
+            event.ignore()
+            QCoreApplication.sendEvent(child, event)
+            self.assertTrue(event.isAccepted(), child)
+        other = self.root.parent / "notes.txt"
+        other.write_text("x", encoding="utf-8")
+        self.drop(self.source, other)
+        self.assertIsNone(page.sample)
+        self.assertIn("하나만", page.status.toolTip())
+        self.drop(other)
+        self.assertIsNone(page.sample)
+        tabbed = self.root.parent / "sample.tsv"
+        tabbed.write_text(self.source.read_text(encoding="utf-8-sig").replace(",", "\t"), encoding="utf-8")
+        self.drop(tabbed)
+        self.assertEqual(page.path, tabbed)
+        self.assertEqual(page.columns[:2], ("month", "customer"))
+        with patch("src.qt.widgets.new_database_page.confirm_dialog", return_value=False) as ask:
+            self.drop(self.source)
+        ask.assert_called_once()
+        self.assertEqual(page.path, tabbed)
+        page.next.click()
+        self.drop(self.source)
+        self.assertEqual(page.path, tabbed)

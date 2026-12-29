@@ -641,7 +641,7 @@ class MartEngine:
                     'SELECT 1 FROM dim_candidates c JOIN mart_dimensions d ON d.dimension=? AND d.natural_key=c.nk '
                     'WHERE c.authority>d.authority AND c.attrs<>d.attributes LIMIT 1', [dim.name],
             ).fetchone():
-                raise ValueError(f'{dim.name} 차원의 기존 원본 속성이 달라졌습니다. 해당 값을 확인한 뒤 다시 검사하세요.')
+                raise ValueError(f'‘{dim.name}’ 묶음에서 같은 대상의 설명 열 값이 새 CSV와 DB에서 다릅니다. 두 값을 확인한 뒤 다시 검사하세요.')
             if not sum_policy:
                 conflict = db.execute('SELECT 1 FROM dim_candidates c JOIN mart_dimensions d ON d.dimension=? AND d.natural_key=c.nk WHERE d.authority=c.authority AND d.attributes<>c.attrs LIMIT 1', [dim.name]).fetchone()
                 if conflict:

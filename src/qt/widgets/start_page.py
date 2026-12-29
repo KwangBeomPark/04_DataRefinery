@@ -6,6 +6,8 @@ from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QPushButto
 from src.mart.database_view import saved_workspaces
 from src.mart.storage import WorkspaceStore
 
+from .page_helpers import set_primary
+
 
 _TEXT = {
     'first_title': ('월별 CSV를 모아 보고서로 만듭니다', 'Turn monthly CSV files into reports', 'Zamień miesięczne pliki CSV w raporty'),
@@ -122,8 +124,6 @@ class StartPage(QWidget):
             widget.setVisible(saved)
         self.draft.setVisible(self.draft_path.is_file())
         # Exactly one filled button: the example for newcomers, the next month otherwise.
-        self.example.setProperty('primary', 'false' if saved else 'true')
-        self.example.style().unpolish(self.example)
-        self.example.style().polish(self.example)
+        set_primary(self.example, not saved)
         self.status.setText(self.t('error').format(detail=self._error) if self._error else '')
         self.status.setVisible(bool(self._error))

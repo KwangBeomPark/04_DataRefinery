@@ -2,13 +2,14 @@
 
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QLabel, QMenu, QPlainTextEdit, QPushButton, QVBoxLayout,
 )
 
 from src.mart.sql_activity import capture_sql
 
 
 _TEXT = {
+    'more': ('더보기', 'More', 'Więcej'),
     'title': ('SQL 보기', 'View SQL', 'Pokaż SQL'),
     'copy': ('SQL 복사', 'Copy SQL', 'Kopiuj SQL'),
     'help': (
@@ -43,6 +44,8 @@ _TEXT = {
 
 
 class SqlView(QPushButton):
+    """A More menu, so SQL stays one step away from the everyday buttons."""
+
     def __init__(self, parent, planned=tuple):
         super().__init__(parent)
         self.planned = planned
@@ -50,14 +53,17 @@ class SqlView(QPushButton):
         self.stage = 'executed'
         self._recording = None
         self.language = 'en'
-        self.clicked.connect(self._show)
+        menu = QMenu(self)
+        self.view = menu.addAction('', self._show)
+        self.setMenu(menu)
 
     def t(self, key):
         return _TEXT[key][{'ko': 0, 'en': 1, 'pl': 2}.get(self.language, 1)]
 
     def apply_language(self, language):
         self.language = language
-        self.setText(self.t('title'))
+        self.setText(self.t('more'))
+        self.view.setText(self.t('title'))
 
     def clear(self):
         self.statements = {}

@@ -1,5 +1,6 @@
 """Focused workflow for editing the selected dimension in Excel."""
 
+import re
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl, Signal
@@ -18,61 +19,63 @@ from src.mart.dimension_excel import (
 from ..dialogs import confirm_dialog, info_dialog
 from .database_view_page import _GridModel
 from .empty_state import EmptyState, next_step_text
+from .page_helpers import BusyBar, fit_contents
 from .sql_view import SqlView
 
 
 _TEXT = {
     'db': ('DB 선택', 'Database', 'Baza'),
-    'dimension': ('차원 선택', 'Dimension', 'Wymiar'),
-    'structure': ('차원 전체 데이터 보기', 'View all dimension rows', 'Pokaż wszystkie wiersze wymiaru'),
+    'dimension': ('묶음 선택', 'Group', 'Grupa'),
+    'structure': ('묶음 전체 자료 보기', 'View all rows in the group', 'Pokaż wszystkie wiersze grupy'),
     'export': ('Excel로 편집', 'Edit in Excel', 'Edytuj w Excelu'),
     'import': ('수정본 가져오기', 'Import edited workbook', 'Wczytaj poprawiony arkusz'),
-    'unmapped': ('미분류 항목만 내보내기', 'Export unmapped members only', 'Eksportuj tylko niesklasyfikowane'),
+    'unmapped': ('분류가 빈 항목만 내보내기', 'Export only items without a classification', 'Eksportuj tylko elementy bez klasyfikacji'),
     'apply': ('백업 후 적용', 'Back up and apply', 'Utwórz kopię i zastosuj'),
     'retry_log': ('로그 다시 저장', 'Retry saving log', 'Ponów zapis dziennika'),
     'cancel': ('미리보기 닫기', 'Close preview', 'Zamknij podgląd'),
-    'initial': ('새 DB를 만든 뒤 여기서 차원 매핑을 관리할 수 있습니다.', 'Create a database to manage its mappings here.', 'Utwórz bazę, aby zarządzać mapowaniem.'),
+    'initial': ('새 DB를 만든 뒤 여기서 대상별 분류를 관리할 수 있습니다.', 'Create a database to manage its classifications here.', 'Utwórz bazę, aby zarządzać klasyfikacją.'),
     'missing_database': ('이 DB를 저장 목록에서 찾을 수 없습니다. 위에서 다른 DB를 고르세요.',
                          'This database is no longer in the saved list. Choose another one above.',
                          'Tej bazy nie ma już na liście. Wybierz inną powyżej.'),
-    'help': ('Excel 오른쪽에 제품 그룹이나 거래선 분류 같은 관리 열을 추가하세요. 원래 키와 열은 유지하고, 수정본을 저장해 불러오세요.',
-             'Add fields such as Product group on the right in Excel. Keep the source keys and columns, then save and import the workbook.',
-             'Dodaj po prawej pola, np. grupę produktów. Zachowaj klucze i kolumny źródłowe, zapisz i wczytaj arkusz.'),
-    'summary': ('항목 {count:,}개 · 미분류 {unmapped:,}개 · 키 {keys}',
-                '{count:,} members · {unmapped:,} unmapped · Key {keys}',
-                'Elementy: {count:,} · bez klasyfikacji: {unmapped:,} · klucz {keys}'),
-    'field': ('관리 열', 'Managed field', 'Pole zarządzane'),
-    'fields_empty': ('Excel에서 첫 관리 열을 추가할 수 있습니다.', 'Add the first managed field in Excel.', 'Dodaj pierwsze pole w Excelu.'),
-    'headers': ('차원 키|관리 열|기존 값|새 값', 'Dimension key|Managed field|Previous value|New value', 'Klucz wymiaru|Pole zarządzane|Poprzednia wartość|Nowa wartość'),
-    'preview': ('변경 값 {changed:,}개 · 새 관리 열 {added}개 · 영향 기간 {periods}개 · 팩트 {rows:,}행',
-                '{changed:,} value changes · {added} new fields · {periods} affected periods · {rows:,} fact rows',
-                'Zmiany wartości: {changed:,} · nowe pola: {added} · okresy: {periods} · wiersze faktów: {rows:,}'),
+    'help': ('Excel 오른쪽에 제품 그룹이나 거래선 분류 같은 분류 열을 추가하세요. 원래 있던 열은 그대로 두고, 수정본을 저장해 불러오세요.',
+             'Add classification columns such as Product group on the right in Excel. Keep the original columns, then save and import the workbook.',
+             'Dodaj po prawej kolumny klasyfikacji, np. grupę produktów. Zachowaj kolumny źródłowe, zapisz i wczytaj arkusz.'),
+    'summary': ('항목 {count:,}개 · 분류가 빈 항목 {unmapped:,}개 · 대상을 구분하는 열 {keys}',
+                '{count:,} items · {unmapped:,} without a classification · Identified by {keys}',
+                'Elementy: {count:,} · bez klasyfikacji: {unmapped:,} · identyfikacja: {keys}'),
+    'field': ('분류 열', 'Classification column', 'Kolumna klasyfikacji'),
+    'fields_empty': ('Excel에서 첫 분류 열을 추가할 수 있습니다.', 'Add the first classification column in Excel.', 'Dodaj pierwszą kolumnę klasyfikacji w Excelu.'),
+    'headers': ('대상|분류 열|기존 값|새 값', 'Item|Classification column|Previous value|New value', 'Element|Kolumna klasyfikacji|Poprzednia wartość|Nowa wartość'),
+    'preview': ('변경 값 {changed:,}개 · 새 분류 열 {added}개 · 영향 기간 {periods}개 · 자료 {rows:,}행',
+                '{changed:,} value changes · {added} new classification columns · {periods} affected periods · {rows:,} rows',
+                'Zmiany wartości: {changed:,} · nowe kolumny klasyfikacji: {added} · okresy: {periods} · wiersze: {rows:,}'),
     'limit': ('앞 500개 변경만 표시합니다.', 'Showing the first 500 value changes.', 'Pokazano pierwsze 500 zmian.'),
     'no_changes': ('적용할 변경이 없습니다. 빈칸은 기존 값을 유지합니다.',
                    'No changes to apply. Blank cells keep existing values.', 'Brak zmian do zastosowania. Puste komórki zachowują wartości.'),
     'working': ('처리 중…', 'Working…', 'Przetwarzanie…'),
     'wait': ('작업이 끝나면 창을 닫을 수 있습니다.', 'You can close the window when the operation finishes.', 'Okno można zamknąć po zakończeniu zadania.'),
     'backup_running': ('검증된 백업을 만들고 변경을 반영하는 중…', 'Creating a verified backup and applying changes…', 'Tworzenie sprawdzonej kopii i stosowanie zmian…'),
+    'file_name': ('{db}_{dimension}_분류.xlsx', '{db}_{dimension}_classification.xlsx', '{db}_{dimension}_klasyfikacja.xlsx'),
     'exported': ('Excel 파일을 저장했습니다. {path}', 'Workbook saved. {path}', 'Zapisano arkusz. {path}'),
-    'applied': ('매핑을 반영했습니다. 백업 {path}', 'Mappings applied. Backup {path}', 'Zastosowano mapowanie. Kopia {path}'),
+    'applied': ('분류를 반영했습니다. 백업 {path}', 'Classifications applied. Backup {path}', 'Zastosowano klasyfikację. Kopia {path}'),
     'already_applied': ('이 수정본은 이미 반영됐습니다. {path}', 'This workbook was already applied. {path}', 'Ten arkusz został już zastosowany. {path}'),
-    'close_warning': ('매핑은 반영됐습니다. 연결 종료 메시지 · {detail} 백업 {path}',
-                      'Mappings applied. Connection close message · {detail} Backup {path}',
-                      'Zastosowano mapowanie. Komunikat zamknięcia · {detail} Kopia {path}'),
+    'close_warning': ('분류는 반영됐습니다. 연결 종료 메시지 · {detail} 백업 {path}',
+                      'Classifications applied. Connection close message · {detail} Backup {path}',
+                      'Zastosowano klasyfikację. Komunikat zamknięcia · {detail} Kopia {path}'),
     'log_pending': ('변경은 반영됐습니다. 최종 로그 저장 실패 · {path}',
                     'Changes were applied. Final log could not be saved · {path}', 'Zastosowano zmiany. Nie zapisano końcowego dziennika · {path}'),
     'finish_preview': ('현재 수정본을 적용하거나 미리보기를 닫은 뒤 다른 항목을 여세요.',
                        'Apply the current workbook or close its preview before opening another item.',
                        'Zastosuj bieżący arkusz lub zamknij podgląd przed otwarciem innego elementu.'),
-    'finish_log': ('현재 매핑의 로그를 먼저 다시 저장하세요.', 'Retry saving the current mapping log first.',
-                   'Najpierw ponów zapis dziennika bieżącego mapowania.'),
-    'log_retry_failed': ('매핑은 반영됐습니다. 로그 저장 실패 · {path}\n{detail}',
-                         'Mappings were applied. Log save failed · {path}\n{detail}',
-                         'Zastosowano mapowanie. Błąd zapisu dziennika · {path}\n{detail}'),
+    'finish_log': ('현재 분류의 로그를 먼저 다시 저장하세요.', 'Retry saving the current classification log first.',
+                   'Najpierw ponów zapis dziennika bieżącej klasyfikacji.'),
+    'log_retry_failed': ('분류는 반영됐습니다. 로그 저장 실패 · {path}\n{detail}',
+                         'Classifications were applied. Log save failed · {path}\n{detail}',
+                         'Zastosowano klasyfikację. Błąd zapisu dziennika · {path}\n{detail}'),
     'close_pending': ('로그 미저장 상태 닫기', 'Close unsaved log notice', 'Zamknij komunikat o niezapisanym dzienniku'),
-    'confirm_close_pending': ('매핑은 반영됐습니다. 로그 미저장 상태를 닫을까요?\n백업 {path}',
-                              'Mappings were applied. Close this unsaved log notice?\nBackup {path}',
-                              'Zastosowano mapowanie. Zamknąć komunikat o niezapisanym dzienniku?\nKopia: {path}'),
+    'confirm_close_pending': ('분류는 반영됐습니다. 로그 미저장 상태를 닫을까요?\n백업 {path}',
+                              'Classifications were applied. Close this unsaved log notice?\nBackup {path}',
+                              'Zastosowano klasyfikację. Zamknąć komunikat o niezapisanym dzienniku?\nKopia: {path}'),
     'error': ('오류 · {detail}', 'Error · {detail}', 'Błąd · {detail}'),
     'reload_error': ('{outcome}\n목록을 다시 불러올 수 없습니다. {detail}',
                      '{outcome}\nCould not reload the list. {detail}',
@@ -110,6 +113,7 @@ class DimensionMappingPage(QWidget):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
         self.databases, self.dimension = QComboBox(), QComboBox()
+        fit_contents(self.databases, 300)
         self.dimension.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.dimension.setMinimumContentsLength(20)
         self.structure = QPushButton()
@@ -125,7 +129,7 @@ class DimensionMappingPage(QWidget):
         actions = QHBoxLayout()
         outer.addLayout(actions)
         self.export, self.load, self.only_unmapped = QPushButton(), QPushButton(), QCheckBox()
-        for widget in (self.export, self.load, self.only_unmapped):
+        for widget in (self.export, self.only_unmapped, self.load):
             actions.addWidget(widget)
         actions.addStretch(1)
         outer.addWidget(self.impact)
@@ -135,6 +139,8 @@ class DimensionMappingPage(QWidget):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setDefaultSectionSize(180)
         outer.addWidget(self.table, 1)
+        self.busy_bar = BusyBar()
+        outer.addWidget(self.busy_bar)
         footer = QHBoxLayout()
         outer.addLayout(footer)
         self.cancel, self.apply = QPushButton(), QPushButton()
@@ -248,7 +254,10 @@ class DimensionMappingPage(QWidget):
 
     def _export(self):
         name = self.dimension.currentData()
-        path, _ = QFileDialog.getSaveFileName(self, self.t('export'), '', 'Excel (*.xlsx)')
+        # Dimension names may hold characters that Windows does not allow in file names.
+        suggested = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', self.t('file_name').format(
+            db=self.databases.currentText(), dimension=name or ''))
+        path, _ = QFileDialog.getSaveFileName(self, self.t('export'), suggested, 'Excel (*.xlsx)')
         if not path or not name:
             return
         target = Path(path) if Path(path).suffix.casefold() == '.xlsx' else Path(path + '.xlsx')
@@ -380,3 +389,4 @@ class DimensionMappingPage(QWidget):
         self.apply.setVisible(approval is not None)
         self.cancel.setEnabled(not self.busy)
         self.apply.setEnabled(not self.busy and self._has_changes)
+        self.busy_bar.setVisible(self.busy)

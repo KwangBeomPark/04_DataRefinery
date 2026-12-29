@@ -33,7 +33,7 @@ class TestQtMainWindow(unittest.TestCase):
         self.assertEqual(window.work_button.text(), "2. 월 자료 추가")
         window.work_actions[2].trigger()
         self.assertIs(window.pages.currentWidget(), window.dimension_mapping)
-        self.assertEqual(window.work_button.text(), "3. 차원 매핑 관리")
+        self.assertEqual(window.work_button.text(), "3. 대상별 분류 관리")
         window.work_actions[3].trigger()
         self.assertIs(window.pages.currentWidget(), window.customer_report)
         self.assertEqual(window.work_button.text(), "4. 보고서 뽑기")

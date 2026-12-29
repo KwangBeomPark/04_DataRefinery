@@ -41,7 +41,10 @@ def apply_light_palette(app: QApplication) -> None:
 
 def get_application_stylesheet() -> str:
     """Return the comprehensive QSS stylesheet for the application."""
+    from src.qt.app import get_asset_path
+
     p = PALETTE
+    arrow = get_asset_path("icons/chevron-down.png").replace("\\", "/")
     return f"""
     * {{
         font-family: {FONT_FAMILY};
@@ -147,9 +150,9 @@ def get_application_stylesheet() -> str:
         color: #FFFFFF;
     }}
     QPushButton[primary="true"]:disabled {{
-        background-color: #A2CAD6;
-        border-color: #A2CAD6;
-        color: #FFFFFF;
+        background-color: #D5E6EC;
+        border-color: #D5E6EC;
+        color: #47606E;
     }}
 
     /* Danger Button */
@@ -179,6 +182,11 @@ def get_application_stylesheet() -> str:
         subcontrol-position: top right;
         width: 24px;
         border-left: none;
+    }}
+    QComboBox::down-arrow {{
+        image: url("{arrow}");
+        width: 12px;
+        height: 12px;
     }}
     QComboBox QAbstractItemView {{
         background-color: {p["surface"]};

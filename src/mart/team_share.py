@@ -1,5 +1,6 @@
 """Prepare verified report files locally and publish them into a shared folder."""
 
+import csv
 import json
 import os
 import re
@@ -46,7 +47,7 @@ def _batch(store, name):
     if path.resolve() != path or (path / 'batch.json').is_symlink():
         raise ValueError('Invalid staged batch path.')
     record = json.loads((path / 'batch.json').read_text(encoding='utf-8'))
-    if record.get('version') != 1 or not isinstance(record.get('files'), list):
+    if not isinstance(record, dict) or record.get('version') != 1 or not isinstance(record.get('files'), list):
         raise ValueError('Invalid staged batch record.')
     if any(not isinstance(item, dict) or not isinstance(item.get('file'), str)
            or not re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]+\.csv', item['file'])
@@ -91,8 +92,13 @@ def _lock_destination(folder):
 def _destination(folder, store):
     if not folder or not Path(folder).is_absolute():
         raise ValueError('Choose an absolute shared folder path.')
-    target = Path(folder).resolve(strict=True)
-    if not target.is_dir() or target == store.root.parent or store.root.parent in target.parents:
+    try:
+        target = Path(folder).resolve(strict=True)
+    except FileNotFoundError as error:
+        raise FileNotFoundError('The shared folder could not be found.') from error
+    if not target.is_dir():
+        raise ValueError('The shared folder could not be found.')
+    if target == store.root.parent or store.root.parent in target.parents:
         raise ValueError('Choose a shared folder outside the Data Refinery workspaces.')
     return target
 
@@ -175,6 +181,32 @@ def _publish_file(source, expected, target, batch):
         if backup_temp is not None:
             with suppress(OSError):
                 backup_temp.unlink(missing_ok=True)
+
+
+def _header(path):
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        return next(csv.reader(stream), [])
+
+
+def changed_columns(store, name, files, folder):
+    """List files whose columns differ from the shared copy, because team workbooks read those columns.
+
+    Anything unreadable is left out here. Publishing checks it again and reports the reason.
+    """
+    changed = []
+    with suppress(OSError, ValueError):
+        batch, _ = _batch(store, name)
+        target = _destination(folder, store)
+        for filename in files:
+            with suppress(OSError):
+                if (target / filename).is_file():
+                    try:
+                        same = _header(target / filename) == _header(batch / filename)
+                    except (ValueError, csv.Error):
+                        same = False  # Another encoding or format is also a change for the workbooks.
+                    if not same:
+                        changed.append(filename)
+    return changed
 
 
 def publish_shared(store, name, files, folder):
